@@ -7,6 +7,9 @@ import { importKey, signMessage, verifyMessage, bufferToBase64, base64ToBuffer }
 import { PEER_SERVER, ICE_SERVERS, IS_DEV, MAX_FILE_SIZE } from '../utils/config';
 import { getRouteInfo } from '../utils/connectionStats';
 import { log, warn, error } from '../utils/logger';
+import { lookupUser } from '../api/auth';
+import { ApiError } from '../api/client';
+import { normalizePhone } from '../utils/phone';
 
 // TODO(Phase 2): a hardcoded shared key is NOT real end-to-end encryption.
 // It is kept only until per-conversation keys (ECDH + AES-GCM) replace it.
@@ -722,13 +725,36 @@ const Dashboard = ({ user, onLogout, theme, toggleTheme }) => {
         setContacts(prev => prev.map(c => (c.id === contactId ? { ...c, name: newName.trim() } : c)));
     };
 
-    const handleAddContact = (contactId, contactName) => {
+    // Contacts are resolved through the server's key directory (real user + trusted public key).
+    // Returns an error message, or null on success.
+    const handleAddContact = async (phoneInput, nickname) => {
+        const phone = normalizePhone(phoneInput);
+        if (!phone) return 'Enter a valid Pakistani mobile number (e.g. 03001234567).';
+        if (phone === user.phone) return 'You cannot add yourself.';
+        const peerId = `phone-${phone}`;
+        if (contactsRef.current.find(c => c.id === peerId)) return 'Contact already exists.';
+
+        let found;
+        try {
+            found = await lookupUser(phone);
+        } catch (e) {
+            if (e instanceof ApiError && e.status === 404) return 'No AetherTalk account exists for that number.';
+            return e instanceof ApiError ? e.message : 'Lookup failed. Try again.';
+        }
+
+        // The directory is the source of truth for the public key (replaces trust-on-first-use)
+        if (found.publicKey) {
+            savePeerKey(user.username, peerId, { publicKey: found.publicKey, displayName: found.displayName, source: 'directory' });
+        }
         setContacts(prev => [...prev, {
-            id: contactId,
-            name: contactName || `User ${contactId.substring(0, 4)}`,
+            id: peerId,
+            userId: found.id,
+            phone,
+            name: nickname || found.displayName,
             lastMessage: '',
             lastMessageTime: '',
         }]);
+        return null;
     };
 
     // ---------- derived view state ----------

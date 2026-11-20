@@ -22,3 +22,4 @@ export const refreshSchema = z.object({ refreshToken: z.string().min(10).max(200
 export const logoutSchema = z.object({ refreshToken: z.string().max(200) });
 export const updateKeySchema = z.object({ publicKey });
 export const lookupSchema = z.object({ phone });
+export const userIdParamSchema = z.object({ id: z.string().uuid() });

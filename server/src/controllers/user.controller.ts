@@ -1,6 +1,6 @@
 import type { RequestHandler } from 'express';
 import type { UserService } from '../services/user.service';
-import { lookupSchema, updateKeySchema } from '../validators/auth.validator';
+import { lookupSchema, updateKeySchema, userIdParamSchema } from '../validators/auth.validator';
 import { toPublicUser } from '../views/user.view';
 
 export function createUserController(users: UserService) {
@@ -19,5 +19,10 @@ export function createUserController(users: UserService) {
     res.json(toPublicUser(await users.lookupByPhone(phone)));
   };
 
-  return { me, updateKey, lookup };
+  const byId: RequestHandler = async (req, res) => {
+    const { id } = userIdParamSchema.parse(req.params);
+    res.json(toPublicUser(await users.getById(id)));
+  };
+
+  return { me, updateKey, lookup, byId };
 }

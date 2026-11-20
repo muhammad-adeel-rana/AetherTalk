@@ -3,15 +3,20 @@ const env = import.meta.env;
 
 export const IS_DEV = env.DEV;
 
-// If VITE_PEER_HOST is empty we fall back to the public PeerJS cloud server.
-export const PEER_SERVER = env.VITE_PEER_HOST
-    ? {
-        host: env.VITE_PEER_HOST,
-        port: Number(env.VITE_PEER_PORT) || (env.VITE_PEER_SECURE === 'true' ? 443 : 9000),
-        path: env.VITE_PEER_PATH || '/myapp',
-        secure: env.VITE_PEER_SECURE === 'true',
-    }
-    : {};
+// Defaults point at the AetherTalk server on the same host that served the page,
+// so it works on localhost AND from a phone on the LAN with no configuration.
+const host = typeof window !== 'undefined' ? window.location.hostname : 'localhost';
+const secure = env.VITE_API_SECURE === 'true';
+
+export const API_URL = env.VITE_API_URL || `${secure ? 'https' : 'http'}://${host}:4100`;
+export const WS_URL = API_URL.replace(/^http/, 'ws') + '/ws';
+
+export const PEER_SERVER = {
+    host: env.VITE_PEER_HOST || host,
+    port: Number(env.VITE_PEER_PORT) || (env.VITE_PEER_SECURE === 'true' ? 443 : 9000),
+    path: env.VITE_PEER_PATH || '/myapp',
+    secure: env.VITE_PEER_SECURE === 'true',
+};
 
 const DEFAULT_ICE = [
     { urls: 'stun:stun.l.google.com:19302' },

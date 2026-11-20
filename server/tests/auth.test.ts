@@ -62,6 +62,12 @@ describe('auth', () => {
     expect(look.body.publicKey.kty).toBe('RSA');
     expect(look.body.password_hash).toBeUndefined();
     expect((await call('GET', '/users/lookup?phone=03008888888', undefined, a.accessToken)).status).toBe(404);
+
+    const byId = await call('GET', `/users/${a.user.id}`, undefined, a.accessToken);
+    expect(byId.status).toBe(200);
+    expect(byId.body.phone).toBe('923005555555');
+    expect((await call('GET', '/users/not-a-uuid', undefined, a.accessToken)).status).toBe(400);
+    expect((await call('GET', `/users/${a.user.id}`)).status).toBe(401);
   });
 
   it('rotates refresh tokens (single use) and supports logout', async () => {

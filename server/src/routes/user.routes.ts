@@ -7,5 +7,6 @@ export function userRoutes(c: ReturnType<typeof createUserController>, auth: Req
   r.get('/me', auth, c.me);
   r.put('/me/key', auth, c.updateKey);
   r.get('/users/lookup', auth, rateLimiter(60, rateLimit), c.lookup);
+  r.get('/users/:id', auth, rateLimiter(120, rateLimit), c.byId); // after /users/lookup
   return r;
 }

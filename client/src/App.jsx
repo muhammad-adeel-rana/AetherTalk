@@ -1,53 +1,48 @@
-import { useState } from 'react';
+import { useState, useEffect } from 'react';
 import AuthPage from './components/AuthPage';
 import Dashboard from './components/Dashboard';
+import { getSession, setSession, onSessionChange } from './api/session';
+import { logout as apiLogout } from './api/auth';
+
+// The app-level user shape used by the UI. `username` is the phone (storage key), `peerId` the WebRTC identity.
+const toAppUser = (u) => ({
+  id: u.id,
+  phone: u.phone,
+  username: u.phone,
+  displayName: u.displayName,
+  peerId: `phone-${u.phone}`,
+  publicKey: u.publicKey,
+});
 
 function App() {
   const [user, setUser] = useState(() => {
-    try {
-      const saved = JSON.parse(localStorage.getItem('chat_current_user') || 'null');
-      if (saved) { delete saved.password; delete saved.passwordHash; delete saved.salt; }
-      return saved;
-    } catch {
-      return null;
-    }
+    const s = getSession();
+    return s?.user ? toAppUser(s.user) : null;
   });
-  const [theme, setTheme] = useState(() => {
-    return localStorage.getItem('chat_theme') || 'light';
-  });
+  const [theme, setTheme] = useState(() => localStorage.getItem('chat_theme') || 'light');
 
-  const handleLogin = (userData) => {
-    setUser(userData);
-    localStorage.setItem('chat_current_user', JSON.stringify(userData));
-  };
+  // Keep UI in sync with the session (e.g. forced logout when a refresh token expires)
+  useEffect(() => onSessionChange((s) => setUser(s?.user ? toAppUser(s.user) : null)), []);
 
-  const handleLogout = () => {
-    setUser(null);
-    localStorage.removeItem('chat_current_user');
+  const handleLogin = (session) => setSession(session);
+
+  const handleLogout = async () => {
+    const s = getSession();
+    setSession(null);
+    if (s?.refreshToken) apiLogout(s.refreshToken).catch(() => { /* best effort */ });
   };
 
   const toggleTheme = () => {
     setTheme(prev => {
-      const newTheme = prev === 'light' ? 'dark' : 'light';
-      localStorage.setItem('chat_theme', newTheme);
-      return newTheme;
+      const next = prev === 'light' ? 'dark' : 'light';
+      localStorage.setItem('chat_theme', next);
+      return next;
     });
   };
 
-  return (
-    <>
-      {!user ? (
-        <AuthPage onLogin={handleLogin} />
-      ) : (
-        <Dashboard
-          user={user}
-          onLogout={handleLogout}
-          theme={theme}
-          toggleTheme={toggleTheme}
-        />
-      )}
-    </>
-  );
+  return user
+    ? <Dashboard user={user} onLogout={handleLogout} theme={theme} toggleTheme={toggleTheme} />
+    : <AuthPage onLogin={handleLogin} />;
 }
 
 export default App;

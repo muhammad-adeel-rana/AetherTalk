@@ -13,31 +13,21 @@ const Sidebar = ({ user, contacts, activeContactId, onSelectContact, onAddContac
     const [addError, setAddError] = useState('');
     const [isCollapsed, setIsCollapsed] = useState(false);
 
-    const handleAddContact = (e) => {
+    const [adding, setAdding] = useState(false);
+
+    const handleAddContact = async (e) => {
         e.preventDefault();
         if (!newContactId.trim() || !newContactName.trim()) {
-            setAddError("ID and Nickname are required.");
+            setAddError("Phone number and nickname are required.");
             return;
         }
-
-        let targetId = newContactId.trim();
-        if (/^\d+$/.test(targetId)) {
-            // Same canonical form as signup: 03xxxxxxxxx -> 923xxxxxxxxx
-            if (targetId.startsWith('03')) targetId = `92${targetId.slice(1)}`;
-            targetId = `phone-${targetId}`;
-        }
-
-        if (targetId === user.peerId) {
-            setAddError("You cannot add yourself.");
+        setAdding(true);
+        const err = await onAddContact(newContactId.trim(), newContactName.trim()); // returns an error message or null
+        setAdding(false);
+        if (err) {
+            setAddError(err);
             return;
         }
-
-        if (contacts.find(c => c.id === targetId)) {
-            setAddError("Contact already exists.");
-            return;
-        }
-
-        onAddContact(targetId, newContactName.trim());
         setNewContactId('');
         setNewContactName('');
         setShowAddModal(false);
@@ -223,10 +213,10 @@ const Sidebar = ({ user, contacts, activeContactId, onSelectContact, onAddContac
                     <div className={`p-6 rounded-xl shadow-2xl w-80 animate-bounce-in ${isDark ? 'bg-gray-800 text-white' : 'bg-white text-gray-800'}`}>
                         <h3 className="font-bold text-lg mb-4">Start New Chat</h3>
                         <form onSubmit={handleAddContact}>
-                            <label className="text-xs font-semibold mb-1 block uppercase text-gray-500">Peer ID / Phone</label>
+                            <label className="text-xs font-semibold mb-1 block uppercase text-gray-500">Phone number</label>
                             <input
                                 className={`w-full border rounded px-3 py-2 mb-3 text-sm focus:ring-2 focus:ring-blue-500 outline-none ${isDark ? 'bg-gray-700 border-gray-600 text-white' : 'bg-white border-gray-300'}`}
-                                placeholder="Enter Connection ID"
+                                placeholder="e.g. 03001234567"
                                 value={newContactId}
                                 onChange={(e) => setNewContactId(e.target.value)}
                                 autoFocus
@@ -252,9 +242,10 @@ const Sidebar = ({ user, contacts, activeContactId, onSelectContact, onAddContac
                                 </button>
                                 <button
                                     type="submit"
-                                    className="px-3 py-1.5 text-sm bg-blue-600 text-white rounded hover:bg-blue-700"
+                                    disabled={adding}
+                                    className="px-3 py-1.5 text-sm bg-blue-600 text-white rounded hover:bg-blue-700 disabled:opacity-50"
                                 >
-                                    Add Contact
+                                    {adding ? 'Looking up…' : 'Add Contact'}
                                 </button>
                             </div>
                         </form>
