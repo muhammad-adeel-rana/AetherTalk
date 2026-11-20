@@ -1,19 +1,22 @@
 import { createServer } from 'node:http';
 import { PeerServer } from 'peer';
 import { createApp } from './app';
-import { config } from './config';
-import { createPool, migrate } from './db';
-import { attachRealtime } from './ws';
+import { config } from './config/env';
+import { buildContainer } from './container';
+import { migrate } from './database/migrate';
+import { createPool } from './database/pool';
+import { attachRealtime } from './realtime';
 
 const pool = createPool(config.DATABASE_URL);
 const applied = await migrate(pool);
 if (applied.length) console.log('Applied migrations:', applied.join(', '));
 
-const server = createServer(createApp(config, pool));
-attachRealtime(server, config, pool);
+const container = buildContainer(config, pool);
+const server = createServer(createApp(config, container));
+attachRealtime(server, config, container);
 server.listen(config.PORT, () => console.log(`API + realtime on :${config.PORT}  (REST, ws://…/ws)`));
 
-// WebRTC signaling (PeerJS) — only brokers handshakes, never sees chat content
+// WebRTC signaling (PeerJS): only brokers handshakes, never sees chat content
 const peer = PeerServer({
   port: config.PEER_PORT,
   path: config.PEER_PATH,

@@ -1,14 +1,11 @@
 import { readdirSync, readFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import pg from 'pg';
+import type { Pool } from './pool';
 
-export const createPool = (connectionString: string) => new pg.Pool({ connectionString, max: 10 });
-export type Pool = pg.Pool;
+const dir = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'migrations');
 
-const dir = join(dirname(fileURLToPath(import.meta.url)), '..', 'migrations');
-
-// Minimal forward-only migration runner (files applied once, in name order)
+// Minimal forward-only migration runner (each file is applied once, in name order)
 export async function migrate(pool: Pool): Promise<string[]> {
   await pool.query(`CREATE TABLE IF NOT EXISTS schema_migrations (name text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())`);
   const done = new Set((await pool.query('SELECT name FROM schema_migrations')).rows.map(r => r.name));

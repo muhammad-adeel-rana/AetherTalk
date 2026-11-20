@@ -3,9 +3,11 @@ import type { AddressInfo } from 'node:net';
 import { generateKeyPairSync } from 'node:crypto';
 import WebSocket from 'ws';
 import { createApp } from '../src/app';
-import type { Config } from '../src/config';
-import { createPool, migrate, type Pool } from '../src/db';
-import { attachRealtime } from '../src/ws';
+import type { Config } from '../src/config/env';
+import { buildContainer } from '../src/container';
+import { migrate } from '../src/database/migrate';
+import { createPool, type Pool } from '../src/database/pool';
+import { attachRealtime } from '../src/realtime';
 
 export const testConfig: Config = {
   NODE_ENV: 'test', PORT: 0, PEER_PORT: 0, PEER_PATH: '/myapp',
@@ -21,8 +23,9 @@ export async function startEnv(opts: { rateLimit?: boolean } = { rateLimit: fals
   const pool = createPool(testConfig.DATABASE_URL);
   await migrate(pool);
   await pool.query('TRUNCATE users, otp_codes, refresh_tokens, messages CASCADE');
-  const server = createServer(createApp(testConfig, pool, opts));
-  const rt = attachRealtime(server, testConfig, pool);
+  const container = buildContainer(testConfig, pool);
+  const server = createServer(createApp(testConfig, container, opts));
+  const rt = attachRealtime(server, testConfig, container);
   await new Promise<void>(r => server.listen(0, '127.0.0.1', r));
   const port = (server.address() as AddressInfo).port;
   return {

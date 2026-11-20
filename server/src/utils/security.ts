@@ -1,7 +1,7 @@
 import { createHash, randomBytes, randomInt, timingSafeEqual } from 'node:crypto';
 import argon2 from 'argon2';
 import jwt from 'jsonwebtoken';
-import type { Config } from './config';
+import type { Config } from '../config/env';
 
 export const sha256 = (s: string) => createHash('sha256').update(s).digest('hex');
 export const hashPassword = (pw: string) => argon2.hash(pw, { type: argon2.argon2id });

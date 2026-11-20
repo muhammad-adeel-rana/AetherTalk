@@ -4,6 +4,26 @@ TypeScript (Express 5 + `ws` + Postgres). One process runs:
 - **REST API + WebSocket** on `PORT` (default 4100)
 - **PeerJS signaling** on `PEER_PORT` (default 9000), used only for WebRTC handshakes
 
+## Architecture (MVC, layered)
+```
+src/
+  index.ts            entry: wiring + listen
+  app.ts              Express app (middleware + routes)
+  container.ts        composition root: models -> services
+  config/env.ts       validated environment
+  database/           pg pool + migration runner
+  models/             M — SQL only; rows in/out        (user, otp, refreshToken, message)
+  views/              V — JSON presenters / WS frames  (user.view, message.view)
+  controllers/        C — HTTP in/out, no SQL/rules    (auth, user, health)
+  services/           business rules                   (auth, user, message, otpSender)
+  routes/             URL -> controller mapping
+  middlewares/        auth, rate limit, errors
+  validators/         zod request/frame schemas
+  realtime/           WebSocket transport + socket controller + connection registry
+  errors/ utils/      HttpError; phone + crypto helpers
+```
+Dependency direction: `routes/realtime -> controllers -> services -> models -> database`. Controllers never touch SQL, models never contain business rules.
+
 ## Run
 ```bash
 npm install
