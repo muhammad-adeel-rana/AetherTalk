@@ -3,742 +3,749 @@ import Peer from 'peerjs';
 import CryptoJS from 'crypto-js';
 import Sidebar from './Sidebar';
 import ChatArea from './ChatArea';
-import { importKey, signMessage, verifyMessage } from '../utils/crypto';
+import { importKey, signMessage, verifyMessage, bufferToBase64, base64ToBuffer } from '../utils/crypto';
+import { PEER_SERVER, ICE_SERVERS, IS_DEV, MAX_FILE_SIZE } from '../utils/config';
+import { getRouteInfo } from '../utils/connectionStats';
+import { log, warn, error } from '../utils/logger';
 
+// TODO(Phase 2): a hardcoded shared key is NOT real end-to-end encryption.
+// It is kept only until per-conversation keys (ECDH + AES-GCM) replace it.
 const SECRET_KEY = "my-super-secret-demo-key";
 
-const Dashboard = ({ user, onLogout, theme, toggleTheme }) => {
-    const [contacts, setContacts] = useState(() => {
-        const saved = localStorage.getItem(`chat_data_${user.username}`);
-        return saved ? JSON.parse(saved).contacts || [] : [];
-    });
-    const [chats, setChats] = useState(() => {
-        const saved = localStorage.getItem(`chat_data_${user.username}`);
-        return saved ? JSON.parse(saved).chats || {} : {};
-    });
-    const [connectionStatus, setConnectionStatus] = useState('disconnected');
-    const [myPrivateKey, setMyPrivateKey] = useState(null);
+const CONNECT_TIMEOUT = 15000; // ms to wait for a data channel to open
+const POLL_INTERVAL = 10000;
+const FILE_CHUNK_SIZE = 16 * 1024;
+const BUFFER_HIGH_WATER = 1024 * 1024; // pause sending when >1MB queued in the data channel
 
-    const peerRef = useRef(null);
-    const connectionsRef = useRef({}); // Map: contactId -> DataConnection
-    // Used to track active contact ID for status updates
+const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+const nowTime = () => new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+
+// ---------- local persistence helpers ----------
+const loadChatData = (username) => {
+    try {
+        const saved = JSON.parse(localStorage.getItem(`chat_data_${username}`) || 'null');
+        if (!saved) return { contacts: [], chats: {} };
+        // Blob URLs do not survive a reload, and "sending" can never be resumed.
+        const chats = Object.fromEntries(Object.entries(saved.chats || {}).map(([k, msgs]) => [
+            k,
+            msgs.map(m => ({
+                ...m,
+                fileUrl: null,
+                status: m.status === 'sending' ? 'failed' : m.status,
+            })),
+        ]));
+        return { contacts: saved.contacts || [], chats };
+    } catch (e) {
+        error('Failed to load chat data', e);
+        return { contacts: [], chats: {} };
+    }
+};
+
+// Trust-on-first-use store of other peers' public keys (learned via handshake)
+const peerKeysKey = (username) => `peer_keys_${username}`;
+const getPeerKeys = (username) => {
+    try { return JSON.parse(localStorage.getItem(peerKeysKey(username)) || '{}'); } catch { return {}; }
+};
+const savePeerKey = (username, peerId, entry) => {
+    const all = getPeerKeys(username);
+    all[peerId] = entry;
+    try { localStorage.setItem(peerKeysKey(username), JSON.stringify(all)); } catch (e) { error('Could not store peer key', e); }
+};
+
+const Dashboard = ({ user, onLogout, theme, toggleTheme }) => {
+    const [contacts, setContacts] = useState(() => loadChatData(user.username).contacts);
+    const [chats, setChats] = useState(() => loadChatData(user.username).chats);
     const [activeContactId, setActiveContactId] = useState(null);
 
-    // Load Private Key on mount
+    // Connection state is tracked PER contact (not one global value)
+    const [connStatus, setConnStatus] = useState({});   // peerId -> connected|connecting|disconnected|error
+    const [routeInfo, setRouteInfo] = useState({});     // peerId -> { route: 'direct'|'relay', ... }
+    const [signalingStatus, setSignalingStatus] = useState('connecting'); // connecting|online|error
+
+    const peerRef = useRef(null);
+    const connectionsRef = useRef({});          // peerId -> DataConnection
+    const privateKeyRef = useRef(null);
+    const activeIdRef = useRef(null);
+    const contactsRef = useRef(contacts);
+    const handlerRef = useRef(null);            // always points at the latest incoming-message handler
+    const transfersRef = useRef({});            // incoming file transfers
+
+    // Keep refs in sync so long-lived PeerJS callbacks never see stale state
+    useEffect(() => { activeIdRef.current = activeContactId; }, [activeContactId]);
+    useEffect(() => { contactsRef.current = contacts; }, [contacts]);
+
+    const setStatus = (peerId, status) =>
+        setConnStatus(prev => (prev[peerId] === status ? prev : { ...prev, [peerId]: status }));
+
+    // Load private key
     useEffect(() => {
-        const loadKey = async () => {
+        (async () => {
             const keyJwkStr = localStorage.getItem(`private_key_${user.username}`);
-            if (keyJwkStr) {
-                try {
-                    const key = await importKey(JSON.parse(keyJwkStr), "sign");
-                    setMyPrivateKey(key);
-                    console.log("Private Key Loaded");
-                } catch (e) {
-                    console.error("Failed to load private key", e);
-                }
+            if (!keyJwkStr) return;
+            try {
+                privateKeyRef.current = await importKey(JSON.parse(keyJwkStr), "sign");
+                log("Private key loaded");
+            } catch (e) {
+                error("Failed to load private key", e);
             }
-        };
-        loadKey();
+        })();
     }, [user.username]);
 
-    // Save Data to LocalStorage on change
+    // Persist (file URLs are never persisted)
     useEffect(() => {
-        if (user.username) {
-            const data = { contacts, chats };
-            localStorage.setItem(`chat_data_${user.username}`, JSON.stringify(data));
+        try {
+            const safeChats = Object.fromEntries(Object.entries(chats).map(([k, msgs]) => [
+                k, msgs.map(m => (m.fileUrl ? { ...m, fileUrl: null } : m)),
+            ]));
+            localStorage.setItem(`chat_data_${user.username}`, JSON.stringify({ contacts, chats: safeChats }));
+        } catch (e) {
+            error('Could not save chat data (storage full?)', e);
         }
     }, [contacts, chats, user.username]);
 
-    // Update status when active contact changes & Auto-Connect & Polling
-    useEffect(() => {
-        if (!activeContactId) {
-            setConnectionStatus('disconnected');
-            return;
+    // ---------- message state helpers ----------
+    const setMsgStatus = (chatId, msgId, status) =>
+        setChats(prev => ({
+            ...prev,
+            [chatId]: (prev[chatId] || []).map(m => (m.id === msgId ? { ...m, status } : m)),
+        }));
+
+    const updateContactLastMessage = (contactId, text, time, msgId) =>
+        setContacts(prev => prev.map(c => (c.id === contactId
+            ? { ...c, lastMessage: text, lastMessageTime: time, lastMessageId: msgId }
+            : c)));
+
+    // ---------- connection management ----------
+    const refreshRoute = (conn) => {
+        setTimeout(async () => {
+            const info = await getRouteInfo(conn.peerConnection);
+            if (info && connectionsRef.current[conn.peer] === conn) {
+                log(`Route to ${conn.peer}:`, info);
+                setRouteInfo(prev => ({ ...prev, [conn.peer]: info }));
+            }
+        }, 800);
+    };
+
+    const sendHandshake = (conn) => {
+        if (!user.publicKey) return;
+        conn.send(JSON.stringify({
+            type: 'handshake',
+            publicKey: user.publicKey,
+            username: user.username,
+            displayName: user.displayName || user.username,
+        }));
+    };
+
+    const dropConnection = (conn, status) => {
+        // Only touch shared state if this conn is still the current one (glare-safe)
+        if (connectionsRef.current[conn.peer] === conn) {
+            delete connectionsRef.current[conn.peer];
+            setStatus(conn.peer, status);
+            setRouteInfo(prev => {
+                if (!prev[conn.peer]) return prev;
+                const next = { ...prev };
+                delete next[conn.peer];
+                return next;
+            });
         }
-
-        const checkConnection = () => {
-            const conn = connectionsRef.current[activeContactId];
-            if (conn && conn.open) {
-                setConnectionStatus('connected');
-            } else if (connectionStatus === 'connecting') {
-                console.log(`Connection attempt to ${activeContactId} already in progress, skipping...`);
-            } else {
-                setConnectionStatus('disconnected');
-                // Auto-Connect attempt if we are PeerReady
-                if (peerRef.current && peerRef.current.id && !conn) {
-                    console.log(`Auto-connecting to ${activeContactId}...`);
-                    setConnectionStatus('connecting');
-                    const newConn = peerRef.current.connect(activeContactId);
-                    setupConnection(newConn);
-                }
-            }
-        };
-
-        checkConnection();
-
-        // Polling to retry connection if peer comes online later
-        const interval = setInterval(() => {
-            const conn = connectionsRef.current[activeContactId];
-            if (!conn || !conn.open) {
-                console.log(`Polling: Retrying connection to ${activeContactId}...`);
-                checkConnection();
-            }
-        }, 10000); // Increased to 10s to give ICE more time
-
-        return () => clearInterval(interval);
-    }, [activeContactId]);
-
-    // Initialize PeerJS
-    useEffect(() => {
-        let peer = null;
-        let retryTimeout = null;
-
-        const initializePeer = () => {
-            peer = new Peer(user.peerId, {
-                debug: 3,
-                config: {
-                    iceServers: [
-                        { urls: 'stun:stun.l.google.com:19302' },
-                        { urls: 'stun:stun1.l.google.com:19302' },
-                        { urls: 'stun:stun2.l.google.com:19302' },
-                        { urls: 'stun:stun3.l.google.com:19302' },
-                        { urls: 'stun:stun4.l.google.com:19302' },
-                        {
-                            urls: [
-                                'turn:openrelay.metered.ca:80',
-                                'turn:openrelay.metered.ca:443?transport=tcp',
-                                'turn:openrelay.metered.ca:443?transport=udp'
-                            ],
-                            username: 'openrelayproject',
-                            credential: 'openrelayproject'
-                        }
-                    ],
-                    iceTransportPolicy: 'all',
-                    iceCandidatePoolSize: 10
-                }
-            });
-
-            peer.on('open', (id) => {
-                console.log('My Peer ID:', id);
-            });
-
-            peer.on('connection', (conn) => {
-                console.log("Incoming connection from:", conn.peer);
-
-                const existing = connectionsRef.current[conn.peer];
-                if (existing) {
-                    if (existing.open) {
-                        console.log(`Already connected to ${conn.peer}, closing incoming.`);
-                        conn.close();
-                        return;
-                    }
-
-                    // GLARE HANDLING: If both sides initiate simultaneously
-                    // Logic: The side with the "smaller" ID wins the initiation race.
-                    if (user.peerId < conn.peer) {
-                        console.warn(`Glare Detected: We (${user.peerId}) are the initiator (smaller ID). Closing incoming to let our outgoing finish.`);
-                        conn.close();
-                        return;
-                    } else {
-                        console.warn(`Glare Detected: We (${user.peerId}) are the receiver (larger ID). Closing our outgoing and accepting incoming.`);
-                        if (existing) {
-                            existing.close();
-                            delete connectionsRef.current[conn.peer];
-                        }
-                    }
-                }
-                setupConnection(conn);
-            });
-
-            peer.on('error', (err) => {
-                console.error("PeerJS Error:", err);
-                if (err.type === 'peer-unavailable') {
-                    // This error is about the *target* peer, not us.
-                    // We handle this in the connection logic usually, but good to know.
-                } else if (err.type === 'unavailable-id') {
-                    console.warn(`ID ${user.peerId} is taken. Retrying in 2s...`);
-                    // Retry initialization
-                    if (retryTimeout) clearTimeout(retryTimeout);
-                    retryTimeout = setTimeout(() => {
-                        console.log("Retrying Peer Init...");
-                        initializePeer();
-                    }, 2000);
-                } else if (err.type === 'network') {
-                    console.error("Network Error - Signaling Server Unreachable");
-                }
-            });
-
-            peerRef.current = peer;
-        };
-
-        initializePeer();
-
-        return () => {
-            if (retryTimeout) clearTimeout(retryTimeout);
-            if (peer) peer.destroy();
-        };
-    }, [user.peerId]);
+        // Abort half-received files from this peer
+        Object.entries(transfersRef.current).forEach(([id, t]) => {
+            if (t.from === conn.peer) delete transfersRef.current[id];
+        });
+    };
 
     const setupConnection = (conn) => {
-        connectionsRef.current[conn.peer] = conn;
+        const peerId = conn.peer;
+        connectionsRef.current[peerId] = conn;
+        conn._startedAt = Date.now();
+        setStatus(peerId, conn.open ? 'connected' : 'connecting');
 
-        // Update status if this connection is for the active contact
-        if (conn.peer === activeContactId) {
-            setConnectionStatus('connecting');
-        }
-
-        const sendHandshake = () => {
-            if (user.publicKey) {
-                console.log(`🤝 Sending Handshake to ${conn.peer}`);
-                // Include Username in Handshake
-                const handshake = JSON.stringify({
-                    type: 'handshake',
-                    publicKey: user.publicKey,
-                    username: user.username,
-                    displayName: user.displayName || user.username // Send Display Name
-                });
-                conn.send(handshake);
-            }
+        const onOpen = () => {
+            if (connectionsRef.current[peerId] !== conn) return; // superseded by a newer connection
+            log(`Connection to ${peerId} open`);
+            setStatus(peerId, 'connected');
+            try { sendHandshake(conn); } catch (e) { error('Handshake failed', e); }
+            refreshRoute(conn);
         };
 
-        if (conn.open) {
-            if (conn.peer === activeContactId) setConnectionStatus('connected');
-            sendHandshake();
-        }
+        conn.on('open', onOpen);
+        if (conn.open) onOpen();
 
-        conn.on('data', (payload) => {
-            console.log("🔒 [DEMO] Received Payload:", payload);
-            handleIncomingMessage(conn.peer, payload);
-        });
-
-        conn.on('open', () => {
-            console.log(`Connection to ${conn.peer} opened (Event)`);
-            // RACE WINNER: Make sure this successful connection is the one we use
-            connectionsRef.current[conn.peer] = conn;
-
-            if (conn.peer === activeContactId) setConnectionStatus('connected');
-            sendHandshake();
-        });
+        conn.on('data', (payload) => handlerRef.current?.(peerId, payload));
 
         conn.on('close', () => {
-            console.log(`Connection to ${conn.peer} closed`);
-            if (conn.peer === activeContactId) setConnectionStatus('disconnected');
-            delete connectionsRef.current[conn.peer];
+            log(`Connection to ${peerId} closed`);
+            dropConnection(conn, 'disconnected');
         });
 
         conn.on('error', (err) => {
-            console.error("Connection Error:", err);
-            if (conn.peer === activeContactId) setConnectionStatus('error');
-
-            // Cleanup on error
-            conn.close();
-            delete connectionsRef.current[conn.peer];
+            error("Connection error:", err);
+            dropConnection(conn, 'error');
+            try { conn.close(); } catch { /* already closed */ }
         });
     };
 
-    // FEATURE: FILE SHARING (Chunking)
-    const fileChunksRef = useRef({}); // Stores partial file chunks: { fileId: { metadata, chunks: [], count } }
+    // Returns an open or in-progress connection, creating one if needed. null if signaling isn't ready.
+    const ensureConnection = (peerId) => {
+        const peer = peerRef.current;
+        if (!peer || !peer.open || peer.destroyed) return null;
 
-    const handleSendFile = async (file) => {
-        if (!activeContactId) return;
+        const existing = connectionsRef.current[peerId];
+        if (existing) {
+            if (existing.open) return existing;
+            if (Date.now() - existing._startedAt < CONNECT_TIMEOUT) return existing; // still negotiating
+            warn(`Connection to ${peerId} timed out, retrying`);
+            const stale = existing;
+            dropConnection(stale, 'disconnected');
+            try { stale.close(); } catch { /* ignore */ }
+        }
 
-        const fileId = crypto.randomUUID();
-        const chunkSize = 16 * 1024; // 16KB chunks
-        const totalChunks = Math.ceil(file.size / chunkSize);
-
-        const timestamp = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-
-        // 1. Send Metadata Packet
-        const metaPacket = {
-            type: 'file-start',
-            fileId,
-            fileName: file.name,
-            fileSize: file.size,
-            fileType: file.type,
-            totalChunks,
-            timestamp
-        };
-
-        let conn = connectionsRef.current[activeContactId];
-        if (!conn || !conn.open) return; // Should handle reconnect logic properly in real app
-
-        conn.send(JSON.stringify(metaPacket));
-
-        // Add "Sending..." local message
-        const localMsg = {
-            id: fileId,
-            sender: 'me',
-            text: `📂 Sending ${file.name}...`,
-            fileUrl: null, // Placeholder
-            time: timestamp,
-            isVerified: true
-        };
-        setChats(prev => ({ ...prev, [activeContactId]: [...(prev[activeContactId] || []), localMsg] }));
-
-
-        // 2. Read & Send Chunks
-        const reader = new FileReader();
-        let offset = 0;
-        let chunkIndex = 0;
-
-        // Recursive reader function to prevent UI freeze
-        const readNextChunk = () => {
-            if (offset < file.size) {
-                const slice = file.slice(offset, offset + chunkSize);
-                reader.readAsArrayBuffer(slice);
-            } else {
-                // Done Reading
-                conn.send(JSON.stringify({ type: 'file-end', fileId }));
-                console.log("File Sent Complete");
-            }
-        };
-
-        reader.onload = (e) => {
-            const buffer = e.target.result;
-            // Convert ArrayBuffer to Base64 to send via PeerJS (JSON safe)
-            // Ideally we send binary, but PeerJS JSON serialization is safer for now
-            const wordArray = CryptoJS.lib.WordArray.create(buffer);
-            const base64 = CryptoJS.enc.Base64.stringify(wordArray);
-
-            conn.send(JSON.stringify({
-                type: 'file-chunk',
-                fileId,
-                chunkIndex,
-                data: base64
-            }));
-
-            offset += chunkSize;
-            chunkIndex++;
-
-            // Allow UI to breathe
-            setTimeout(readNextChunk, 5);
-        };
-
-        readNextChunk();
+        const conn = peer.connect(peerId, { reliable: true });
+        setupConnection(conn);
+        return conn;
     };
 
-    // Update Incoming Logic
-    const handleIncomingMessage = async (senderId, payload) => {
-        // ... (Handshake Logic - kept same)
-        try {
-            if (typeof payload === 'string' && payload.startsWith('{')) {
-                const data = JSON.parse(payload);
-                if (data.type === 'handshake') { /* ... existing handshake logic ... */
-                    // Kept existing logic inside original file
-                }
+    // Resolve with an OPEN connection, or null if it cannot be established in time
+    const whenOpen = async (peerId, timeout = CONNECT_TIMEOUT) => {
+        const deadline = Date.now() + timeout;
+        if (!ensureConnection(peerId)) return null;
+        while (Date.now() < deadline) {
+            const c = connectionsRef.current[peerId];
+            if (c?.open) return c;
+            if (!c) return null; // connection failed / was dropped
+            await sleep(150);
+        }
+        return null;
+    };
 
-                // FILE HANDLING
-                if (data.type === 'file-start') {
-                    console.log(`📂 Receiving file ${data.fileName} from ${senderId}`);
-                    fileChunksRef.current[data.fileId] = {
-                        chunks: [],
-                        metadata: data,
-                        receivedCount: 0
-                    };
-                    return;
-                }
+    // Auto-connect to the active chat (and its members for groups) + keep retrying
+    useEffect(() => {
+        if (!activeContactId) return;
 
-                if (data.type === 'file-chunk') {
-                    const transfer = fileChunksRef.current[data.fileId];
-                    if (transfer) {
-                        transfer.chunks[data.chunkIndex] = data.data; // Store base64
-                        transfer.receivedCount++;
-                    }
-                    return;
-                }
+        const targets = () => {
+            const c = contactsRef.current.find(x => x.id === activeContactId);
+            return c?.isGroup ? c.members.filter(m => m !== user.peerId) : [activeContactId];
+        };
+        const connectAll = () => targets().forEach(id => {
+            const c = connectionsRef.current[id];
+            if (!c || !c.open) ensureConnection(id);
+        });
 
-                if (data.type === 'file-end') {
-                    const transfer = fileChunksRef.current[data.fileId];
-                    if (transfer) {
-                        console.log("📂 File Receive Complete, assembling...");
-                        // Reassemble Base64 -> Blob
-                        // Sort just in case order messed up (PeerJS is ordered though)
-                        const orderedChunks = transfer.chunks;
+        connectAll();
+        const interval = setInterval(connectAll, POLL_INTERVAL);
+        return () => clearInterval(interval);
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [activeContactId]);
 
-                        // Convert Base64 array back to Blobs
-                        const blobParts = orderedChunks.map(b64 => {
-                            const byteCharacters = atob(b64);
-                            const byteNumbers = new Array(byteCharacters.length);
-                            for (let i = 0; i < byteCharacters.length; i++) {
-                                byteNumbers[i] = byteCharacters.charCodeAt(i);
-                            }
-                            return new Uint8Array(byteNumbers);
-                        });
+    // ---------- PeerJS lifecycle ----------
+    useEffect(() => {
+        let cancelled = false;
+        let peer = null;
+        let retryTimer = null;
+        let attempts = 0;
 
-                        const blob = new Blob(blobParts, { type: transfer.metadata.fileType });
-                        const url = URL.createObjectURL(blob);
-
-                        // Add Message
-                        setChats(prev => ({
-                            ...prev,
-                            [senderId]: [...(prev[senderId] || []), {
-                                id: transfer.metadata.fileId,
-                                sender: senderId,
-                                text: transfer.metadata.fileName,
-                                isFile: true,
-                                fileUrl: url,
-                                fileType: transfer.metadata.fileType,
-                                time: transfer.metadata.timestamp
-                            }]
-                        }));
-
-                        updateContactLastMessage(senderId, `📎 ${transfer.metadata.fileName}`, transfer.metadata.timestamp);
-                        delete fileChunksRef.current[data.fileId];
-                    }
-                    return;
-                }
-
-                // GROUP INVITE
-                if (data.type === 'group-invite') {
-                    console.log(`👥 Received Group Invite: ${data.name}`);
-                    setContacts(prev => {
-                        if (prev.find(c => c.id === data.groupId)) return prev;
-                        return [...prev, {
-                            id: data.groupId,
-                            name: data.name,
-                            isGroup: true,
-                            members: data.members,
-                            lastMessage: 'You were added',
-                            lastMessageTime: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-                        }];
-                    });
-                    return;
-                }
-
+        const scheduleRetry = (reason, maxAttempts) => {
+            if (cancelled) return;
+            attempts++;
+            if (maxAttempts && attempts > maxAttempts) {
+                error(`Giving up: ${reason}`);
+                setSignalingStatus('error');
+                return;
             }
-        } catch (e) { }
+            const delay = Math.min(2000 * 2 ** (attempts - 1), 30000);
+            warn(`${reason}. Re-initialising in ${delay}ms (attempt ${attempts})`);
+            clearTimeout(retryTimer);
+            retryTimer = setTimeout(init, delay);
+        };
 
+        const init = () => {
+            if (cancelled) return;
+            if (peer && !peer.destroyed) peer.destroy();
+            setSignalingStatus('connecting');
 
+            peer = new Peer(user.peerId, {
+                ...PEER_SERVER,
+                debug: IS_DEV ? 1 : 0,
+                config: { iceServers: ICE_SERVERS, iceCandidatePoolSize: 10 },
+            });
+            peerRef.current = peer;
+            const thisPeer = peer;
+
+            thisPeer.on('open', (id) => {
+                log('My Peer ID:', id);
+                attempts = 0;
+                setSignalingStatus('online');
+                const active = activeIdRef.current;
+                if (active) {
+                    const c = contactsRef.current.find(x => x.id === active);
+                    (c?.isGroup ? c.members.filter(m => m !== user.peerId) : [active]).forEach(ensureConnection);
+                }
+            });
+
+            thisPeer.on('connection', (conn) => {
+                log("Incoming connection from:", conn.peer);
+                const existing = connectionsRef.current[conn.peer];
+                if (existing) {
+                    if (existing.open) {
+                        conn.close(); // already connected
+                        return;
+                    }
+                    // Glare: both sides dialled at once. The side with the smaller ID keeps its outgoing connection.
+                    if (user.peerId < conn.peer) {
+                        warn(`Glare with ${conn.peer}: keeping our outgoing connection`);
+                        conn.close();
+                        return;
+                    }
+                    warn(`Glare with ${conn.peer}: accepting incoming, dropping our outgoing`);
+                    try { existing.close(); } catch { /* ignore */ }
+                }
+                setupConnection(conn);
+            });
+
+            thisPeer.on('disconnected', () => {
+                if (cancelled || thisPeer.destroyed) return;
+                warn('Lost signaling connection, reconnecting…');
+                setSignalingStatus('connecting');
+                setTimeout(() => {
+                    if (!cancelled && !thisPeer.destroyed) {
+                        try { thisPeer.reconnect(); } catch { scheduleRetry('reconnect failed'); }
+                    }
+                }, 2000);
+            });
+
+            thisPeer.on('error', (err) => {
+                error("PeerJS error:", err.type, err.message);
+                if (err.type === 'peer-unavailable') {
+                    // The *target* is offline. Fail that attempt quickly instead of waiting for the timeout.
+                    const m = /peer (\S+)/.exec(err.message || '');
+                    const target = m && m[1];
+                    const c = target && connectionsRef.current[target];
+                    if (c && !c.open) {
+                        dropConnection(c, 'disconnected');
+                        try { c.close(); } catch { /* ignore */ }
+                    }
+                } else if (err.type === 'unavailable-id') {
+                    // Our ID is still held (old tab / React dev remount). Retry a few times.
+                    scheduleRetry(`ID ${user.peerId} is taken`, 6);
+                } else if (['network', 'server-error', 'socket-error', 'socket-closed'].includes(err.type)) {
+                    setSignalingStatus('error');
+                    if (thisPeer.destroyed) scheduleRetry('signaling unreachable');
+                }
+            });
+        };
+
+        init();
+
+        const connections = connectionsRef.current;
+        return () => {
+            cancelled = true;
+            clearTimeout(retryTimer);
+            if (peer && !peer.destroyed) peer.destroy();
+            Object.values(connections).forEach(c => { try { c.close(); } catch { /* ignore */ } });
+            connectionsRef.current = {};
+            peerRef.current = null;
+        };
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [user.peerId]);
+
+    // ---------- verification ----------
+    const verifyFrom = async (peerId, id, text, time, signature) => {
+        if (!signature) return false;
+        let keyJwk = getPeerKeys(user.username)[peerId]?.publicKey;
+        if (!keyJwk) {
+            // Fallback: account created in this same browser
+            const allUsers = JSON.parse(localStorage.getItem('chat_users') || '{}');
+            keyJwk = Object.values(allUsers).find(u => u.peerId === peerId)?.publicKey;
+        }
+        if (!keyJwk) {
+            warn(`Cannot verify ${peerId}: no public key yet`);
+            return false;
+        }
+        try {
+            const publicKey = await importKey(keyJwk, "verify");
+            return await verifyMessage(publicKey, id + text + time, signature);
+        } catch (e) {
+            error("Verification failed", e);
+            return false;
+        }
+    };
+
+    // ---------- incoming ----------
+    const parsePlain = (payload) => {
+        if (typeof payload !== 'string' || !payload.startsWith('{')) return null;
+        try { return JSON.parse(payload); } catch { return null; }
+    };
+
+    const handleIncomingMessage = async (senderId, payload) => {
+        const data = parsePlain(payload);
+
+        if (data) {
+            // --- Handshake: trust-on-first-use public key exchange ---
+            if (data.type === 'handshake') {
+                if (data.publicKey && data.publicKey.kty === 'RSA') {
+                    const known = getPeerKeys(user.username)[senderId];
+                    if (!known) {
+                        savePeerKey(user.username, senderId, {
+                            publicKey: data.publicKey,
+                            displayName: String(data.displayName || '').slice(0, 60),
+                        });
+                        log(`Stored public key for ${senderId} (first use)`);
+                    } else if (known.publicKey.n !== data.publicKey.n) {
+                        warn(`⚠ Public key for ${senderId} CHANGED. Ignoring new key.`);
+                    }
+                }
+                return;
+            }
+
+            // --- Files ---
+            if (data.type === 'file-start') {
+                const size = Number(data.fileSize);
+                const total = Number(data.totalChunks);
+                if (!data.fileId || !(size >= 0) || size > MAX_FILE_SIZE || !(total >= 0) || total > Math.ceil(MAX_FILE_SIZE / FILE_CHUNK_SIZE) + 1) {
+                    warn(`Rejected file-start from ${senderId}`);
+                    return;
+                }
+                transfersRef.current[data.fileId] = {
+                    from: senderId,
+                    chunks: new Array(total),
+                    receivedCount: 0,
+                    metadata: {
+                        fileId: data.fileId,
+                        fileName: String(data.fileName || 'file').slice(0, 200),
+                        fileSize: size,
+                        fileType: String(data.fileType || 'application/octet-stream').slice(0, 100),
+                        totalChunks: total,
+                        timestamp: nowTime(),
+                    },
+                };
+                return;
+            }
+
+            if (data.type === 'file-chunk') {
+                const t = transfersRef.current[data.fileId];
+                if (t && t.from === senderId && Number.isInteger(data.chunkIndex)
+                    && data.chunkIndex >= 0 && data.chunkIndex < t.metadata.totalChunks
+                    && t.chunks[data.chunkIndex] === undefined && typeof data.data === 'string') {
+                    t.chunks[data.chunkIndex] = data.data;
+                    t.receivedCount++;
+                }
+                return;
+            }
+
+            if (data.type === 'file-end') {
+                const t = transfersRef.current[data.fileId];
+                if (!t || t.from !== senderId) return;
+                delete transfersRef.current[data.fileId];
+
+                if (t.receivedCount !== t.metadata.totalChunks) {
+                    error(`File ${t.metadata.fileName} incomplete (${t.receivedCount}/${t.metadata.totalChunks}), discarded`);
+                    return;
+                }
+                const blob = new Blob(t.chunks.map(b64 => new Uint8Array(base64ToBuffer(b64))), { type: t.metadata.fileType });
+                const m = t.metadata;
+                setChats(prev => ({
+                    ...prev,
+                    [senderId]: [...(prev[senderId] || []), {
+                        id: m.fileId, sender: senderId, text: m.fileName, isFile: true,
+                        fileUrl: URL.createObjectURL(blob), fileType: m.fileType, fileSize: m.fileSize,
+                        time: m.timestamp, ts: Date.now(),
+                    }],
+                }));
+                setContacts(prev => (prev.find(c => c.id === senderId) ? prev : [...prev, { id: senderId, name: getPeerKeys(user.username)[senderId]?.displayName || senderId, lastMessage: '', lastMessageTime: '' }]));
+                updateContactLastMessage(senderId, `📎 ${m.fileName}`, m.timestamp, m.fileId);
+                return;
+            }
+
+            // --- Group invite (must come from a member and include us) ---
+            if (data.type === 'group-invite') {
+                const valid = typeof data.groupId === 'string' && data.groupId.startsWith('group-')
+                    && Array.isArray(data.members)
+                    && data.members.includes(senderId) && data.members.includes(user.peerId);
+                if (!valid) {
+                    warn(`Rejected invalid group invite from ${senderId}`);
+                    return;
+                }
+                setContacts(prev => {
+                    if (prev.find(c => c.id === data.groupId)) return prev;
+                    return [...prev, {
+                        id: data.groupId,
+                        name: String(data.name || 'Group').slice(0, 60),
+                        isGroup: true,
+                        members: data.members.map(String),
+                        lastMessage: 'You were added',
+                        lastMessageTime: nowTime(),
+                    }];
+                });
+                return;
+            }
+            return; // unknown plaintext type
+        }
+
+        // --- Encrypted packets ---
+        let parsed;
         try {
             const bytes = CryptoJS.AES.decrypt(payload, SECRET_KEY);
-            const originalString = bytes.toString(CryptoJS.enc.Utf8);
-
-            if (originalString) {
-                const parsed = JSON.parse(originalString);
-
-                // Handle deletion
-                if (parsed.type === 'delete') {
-                    const chatId = parsed.groupId || senderId; // If group delete, target group
-                    setChats(prev => ({
-                        ...prev,
-                        [chatId]: (prev[chatId] || []).map(msg =>
-                            msg.id === parsed.targetId
-                                ? { ...msg, deleted: true, text: '' } // Clear text for security
-                                : msg
-                        )
-                    }));
-                    // Also update last msg if it was deleted
-                    setContacts(prev => prev.map(c => {
-                        if (c.id === chatId && c.lastMessageId === parsed.targetId) {
-                            return { ...c, lastMessage: '🚫 This message was deleted' };
-                        }
-                        return c;
-                    }));
-                    return;
-                }
-
-                // Handle Group Message
-                if (parsed.type === 'group-msg') {
-                    const { groupId, id, text, time, signature, senderId: msgSenderId } = parsed;
-
-                    // Verify (Simplification: using sender's public key if available)
-                    // In real mesh, we need to look up the msgSenderId's key.
-                    // For now, let's skip strict sig verification or look up user from contacts.
-
-                    setChats(prev => {
-                        const chatHistory = prev[groupId] || [];
-                        if (chatHistory.find(m => m.id === id)) return prev;
-
-                        // Determine display name of sender
-                        const senderContact = contacts.find(c => c.id === msgSenderId);
-                        const senderName = senderContact ? senderContact.name : msgSenderId.substring(0, 6);
-
-                        return {
-                            ...prev,
-                            [groupId]: [...chatHistory, {
-                                id,
-                                sender: msgSenderId, // Keep raw ID for logic
-                                senderName: senderName, // UI can use this
-                                text, time, isVerified: true
-                            }]
-                        };
-                    });
-                    updateContactLastMessage(groupId, `${msgSenderId.substring(0, 4)}: ${text}`, time, id);
-                    return;
-                }
-
-                // Normal Message
-                const { id, text, time, signature } = parsed;
-
-                let isVerified = false;
-                const allUsers = JSON.parse(localStorage.getItem('chat_users') || '{}');
-                const senderUser = Object.values(allUsers).find(u => u.peerId === senderId);
-
-                if (senderUser && senderUser.publicKey && signature) {
-                    try {
-                        const publicKey = await importKey(senderUser.publicKey, "verify");
-                        // Verify signature of ID + Text + Time
-                        isVerified = await verifyMessage(publicKey, id + text + time, signature);
-                        console.log(`✅ Signature Verified for ${senderId}`);
-                    } catch (e) {
-                        console.error("Verification failed", e);
-                    }
-                } else {
-                    console.warn("Cannot verify: Missing public key or signature. Handshake might be needed.");
-                }
-
-                setChats(prev => {
-                    const chatHistory = prev[senderId] || [];
-                    // Dedup check (just in case)
-                    if (chatHistory.find(m => m.id === id)) return prev;
-
-                    return {
-                        ...prev,
-                        [senderId]: [...chatHistory, { id, sender: senderId, text, time, isVerified }]
-                    };
-                });
-
-                updateContactLastMessage(senderId, text, time, id);
-
-                setContacts(prev => {
-                    if (!prev.find(c => c.id === senderId)) {
-                        return [...prev, {
-                            id: senderId,
-                            name: senderUser ? senderUser.username : senderId.substring(0, 6),
-                            lastMessage: text,
-                            lastMessageTime: time,
-                            lastMessageId: id
-                        }];
-                    }
-                    return prev;
-                });
-            }
+            const original = bytes.toString(CryptoJS.enc.Utf8);
+            if (!original) return;
+            parsed = JSON.parse(original);
         } catch (err) {
-            console.error("Decryption failed:", err);
+            error("Decryption/parse failed:", err);
+            return;
+        }
+
+        // Delete: a peer may only delete messages THEY sent
+        if (parsed.type === 'delete') {
+            let chatId = senderId;
+            if (parsed.groupId) {
+                const g = contactsRef.current.find(c => c.id === parsed.groupId && c.isGroup);
+                if (!g || !g.members.includes(senderId)) return;
+                chatId = parsed.groupId;
+            }
+            setChats(prev => ({
+                ...prev,
+                [chatId]: (prev[chatId] || []).map(msg =>
+                    (msg.id === parsed.targetId && msg.sender === senderId)
+                        ? { ...msg, deleted: true, text: '' }
+                        : msg),
+            }));
+            setContacts(prev => prev.map(c => (c.id === chatId && c.lastMessageId === parsed.targetId
+                ? { ...c, lastMessage: '🚫 This message was deleted' } : c)));
+            return;
+        }
+
+        // Group message
+        if (parsed.type === 'group-msg') {
+            const { groupId, id, text, time, signature, senderId: claimedSender } = parsed;
+            const group = contactsRef.current.find(c => c.id === groupId && c.isGroup);
+            if (!group || claimedSender !== senderId || !group.members.includes(senderId)) {
+                warn(`Rejected group message from ${senderId}`);
+                return;
+            }
+            const isVerified = await verifyFrom(senderId, id, text, time, signature);
+            const senderName = contactsRef.current.find(c => c.id === senderId)?.name
+                || getPeerKeys(user.username)[senderId]?.displayName
+                || senderId.substring(0, 6);
+
+            setChats(prev => {
+                const history = prev[groupId] || [];
+                if (history.find(m => m.id === id)) return prev;
+                return { ...prev, [groupId]: [...history, { id, sender: senderId, senderName, text, time, ts: Date.now(), isVerified }] };
+            });
+            updateContactLastMessage(groupId, `${senderName}: ${text}`, time, id);
+            return;
+        }
+
+        // Direct message
+        if (parsed.type === 'msg') {
+            const { id, text, time, signature } = parsed;
+            const isVerified = await verifyFrom(senderId, id, text, time, signature);
+
+            setChats(prev => {
+                const history = prev[senderId] || [];
+                if (history.find(m => m.id === id)) return prev;
+                return { ...prev, [senderId]: [...history, { id, sender: senderId, text, time, ts: Date.now(), isVerified }] };
+            });
+
+            setContacts(prev => {
+                if (prev.find(c => c.id === senderId)) {
+                    return prev.map(c => (c.id === senderId ? { ...c, lastMessage: text, lastMessageTime: time, lastMessageId: id } : c));
+                }
+                return [...prev, {
+                    id: senderId,
+                    name: getPeerKeys(user.username)[senderId]?.displayName || senderId.substring(0, 6),
+                    lastMessage: text, lastMessageTime: time, lastMessageId: id,
+                }];
+            });
         }
     };
 
-    const updateContactLastMessage = (contactId, text, time, msgId) => {
-        setContacts(prev => prev.map(c => {
-            if (c.id === contactId) {
-                return {
-                    ...c,
-                    lastMessage: text,
-                    lastMessageTime: time,
-                    lastMessageId: msgId
-                };
-            }
-            return c;
+    useEffect(() => { handlerRef.current = handleIncomingMessage; });
+
+    // ---------- outgoing ----------
+    const encrypt = (obj) => CryptoJS.AES.encrypt(JSON.stringify(obj), SECRET_KEY).toString();
+
+    const handleSendMessage = async (text) => {
+        const chatId = activeContactId;
+        if (!chatId || !text || !text.trim()) return;
+
+        const time = nowTime();
+        const id = crypto.randomUUID();
+        let signature = null;
+        if (privateKeyRef.current) {
+            try { signature = await signMessage(privateKeyRef.current, id + text + time); }
+            catch (e) { error("Signing failed", e); }
+        }
+
+        setChats(prev => ({
+            ...prev,
+            [chatId]: [...(prev[chatId] || []), { id, sender: 'me', text, time, ts: Date.now(), isVerified: true, status: 'sending' }],
         }));
+        updateContactLastMessage(chatId, text, time, id);
+
+        const contact = contactsRef.current.find(c => c.id === chatId);
+
+        if (contact?.isGroup) {
+            const packet = encrypt({ type: 'group-msg', groupId: chatId, id, text, time, signature, senderId: user.peerId });
+            const results = await Promise.all(contact.members.filter(m => m !== user.peerId).map(async (memberId) => {
+                const conn = await whenOpen(memberId);
+                if (!conn) return false;
+                try { conn.send(packet); return true; } catch { return false; }
+            }));
+            setMsgStatus(chatId, id, results.some(Boolean) ? 'sent' : 'failed');
+        } else {
+            const conn = await whenOpen(chatId);
+            let ok = false;
+            if (conn) {
+                try { conn.send(encrypt({ type: 'msg', id, text, time, signature })); ok = true; }
+                catch (e) { error('Send failed', e); }
+            }
+            setMsgStatus(chatId, id, ok ? 'sent' : 'failed');
+        }
     };
 
-    // FEATURE: MESH GROUP CHAT
-    const handleCreateGroup = (groupName, memberIds) => {
-        const groupId = `group-${crypto.randomUUID()}`;
-        const members = [...memberIds, user.peerId]; // Include self
-
-        const newGroup = {
-            id: groupId,
-            name: groupName,
-            isGroup: true,
-            members: members,
-            lastMessage: 'Group Created',
-            lastMessageTime: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-        };
-
-        setContacts(prev => [...prev, newGroup]);
-
-        // Broadcast Invite to all members
-        members.forEach(memberId => {
-            if (memberId === user.peerId) return;
-
-            const conn = connectionsRef.current[memberId];
-            if (conn && conn.open) {
-                const invite = {
-                    type: 'group-invite',
-                    groupId,
-                    name: groupName,
-                    members
-                };
-                conn.send(JSON.stringify(invite));
-            } else {
-                // Try to connect and send (Simplified for demo)
-                const newConn = peerRef.current.connect(memberId);
-                setupConnection(newConn);
-                newConn.on('open', () => {
-                    const invite = {
-                        type: 'group-invite',
-                        groupId,
-                        name: groupName,
-                        members
-                    };
-                    newConn.send(JSON.stringify(invite));
-                });
-            }
+    const handleRetry = () => {
+        const id = activeIdRef.current;
+        if (!id) return;
+        const c = contactsRef.current.find(x => x.id === id);
+        const targets = c?.isGroup ? c.members.filter(m => m !== user.peerId) : [id];
+        targets.forEach(t => {
+            if (connectionsRef.current[t]?.open) return;
+            // Drop any stuck attempt so a fresh one starts immediately
+            const stuck = connectionsRef.current[t];
+            if (stuck) { dropConnection(stuck, 'disconnected'); try { stuck.close(); } catch { /* ignore */ } }
+            whenOpen(t).then(conn => { if (!conn) setStatus(t, 'disconnected'); });
         });
     };
 
-    const handleSendMessage = async (text) => {
-        if (!activeContactId) return;
-
-        const time = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-        const id = crypto.randomUUID();
-        let signature = null;
-
-        if (myPrivateKey) {
-            try {
-                signature = await signMessage(myPrivateKey, id + text + time);
-            } catch (e) { console.error("Signing failed", e); }
+    const handleSendFile = async (file) => {
+        const chatId = activeContactId;
+        if (!chatId || !file) return;
+        if (contactsRef.current.find(c => c.id === chatId)?.isGroup) {
+            alert("File sharing in groups is not supported yet.");
+            return;
+        }
+        if (file.size > MAX_FILE_SIZE) {
+            alert(`File too large. Maximum is ${Math.round(MAX_FILE_SIZE / 1024 / 1024)} MB.`);
+            return;
         }
 
-        const newMsg = { id, sender: 'me', text, time, isVerified: true };
+        const fileId = crypto.randomUUID();
+        const totalChunks = Math.ceil(file.size / FILE_CHUNK_SIZE);
+        const time = nowTime();
 
-        // Optimistic UI Update
         setChats(prev => ({
             ...prev,
-            [activeContactId]: [...(prev[activeContactId] || []), newMsg]
+            [chatId]: [...(prev[chatId] || []), {
+                id: fileId, sender: 'me', text: file.name, isFile: true,
+                fileUrl: URL.createObjectURL(file), fileType: file.type, fileSize: file.size,
+                time, ts: Date.now(), isVerified: true, status: 'sending',
+            }],
         }));
-        updateContactLastMessage(activeContactId, text, time, id);
+        updateContactLastMessage(chatId, `📎 ${file.name}`, time, fileId);
 
-        // SEND LOGIC
-        const activeContact = contacts.find(c => c.id === activeContactId);
+        try {
+            const conn = await whenOpen(chatId);
+            if (!conn) throw new Error('peer not reachable');
 
-        if (activeContact && activeContact.isGroup) {
-            // BROADCAST to all members
-            console.log(`📢 Broadcasting to Group ${activeContact.name}`);
-            activeContact.members.forEach(memberId => {
-                if (memberId === user.peerId) return; // Don't send to self
+            conn.send(JSON.stringify({
+                type: 'file-start', fileId, fileName: file.name, fileSize: file.size,
+                fileType: file.type, totalChunks, timestamp: time,
+            }));
 
-                const sendToMember = (conn) => {
-                    const payload = JSON.stringify({
-                        type: 'group-msg',
-                        groupId: activeContactId,
-                        id, text, time, signature,
-                        senderId: user.peerId
-                    }); // In real app, encrypt this!
-                    // For demo, we might skip encryption for groups or use a shared group key (advanced).
-                    // We'll just send plaintext wrapped in encryption for now for simplicity or re-encrypt for each peer.
-
-                    // Re-encrypt for specific peer
-                    const ciphertext = CryptoJS.AES.encrypt(payload, SECRET_KEY).toString();
-                    conn.send(ciphertext);
-                };
-
-                const conn = connectionsRef.current[memberId];
-                if (conn && conn.open) {
-                    sendToMember(conn);
-                } else {
-                    // Auto-connect if missing
-                    const newConn = peerRef.current.connect(memberId);
-                    setupConnection(newConn);
-                    newConn.on('open', () => sendToMember(newConn));
+            for (let i = 0; i < totalChunks; i++) {
+                // Backpressure: don't flood the data channel
+                while (conn.open && conn.dataChannel && conn.dataChannel.bufferedAmount > BUFFER_HIGH_WATER) {
+                    await sleep(25);
                 }
-            });
-
-        } else {
-            // P2P Direct Message
-            const sendData = (connection) => {
-                const dataPacket = JSON.stringify({ type: 'msg', id, text, time, signature });
-                const ciphertext = CryptoJS.AES.encrypt(dataPacket, SECRET_KEY).toString();
-                connection.send(ciphertext);
-            };
-
-            let conn = connectionsRef.current[activeContactId];
-            if (conn && conn.open) {
-                sendData(conn);
-            } else {
-                console.log(`Connecting to ${activeContactId}...`);
-                setConnectionStatus('connecting');
-                conn = peerRef.current.connect(activeContactId);
-                setupConnection(conn);
-                conn.on('open', () => sendData(conn));
+                if (!conn.open) throw new Error('connection closed mid-transfer');
+                const buf = await file.slice(i * FILE_CHUNK_SIZE, (i + 1) * FILE_CHUNK_SIZE).arrayBuffer();
+                conn.send(JSON.stringify({ type: 'file-chunk', fileId, chunkIndex: i, data: bufferToBase64(buf) }));
             }
+            conn.send(JSON.stringify({ type: 'file-end', fileId }));
+            setMsgStatus(chatId, fileId, 'sent');
+        } catch (e) {
+            error('File send failed:', e);
+            setMsgStatus(chatId, fileId, 'failed');
         }
     };
 
-    // New Feature: Delete Message
+    const handleCreateGroup = (groupName, memberIds) => {
+        const groupId = `group-${crypto.randomUUID()}`;
+        const members = [...memberIds, user.peerId];
+
+        setContacts(prev => [...prev, {
+            id: groupId, name: groupName, isGroup: true, members,
+            lastMessage: 'Group Created', lastMessageTime: nowTime(),
+        }]);
+
+        const invite = JSON.stringify({ type: 'group-invite', groupId, name: groupName, members });
+        memberIds.forEach(async (memberId) => {
+            const conn = await whenOpen(memberId);
+            if (conn) conn.send(invite);
+            else warn(`Could not deliver group invite to ${memberId} (offline). Offline delivery arrives with the backend.`);
+        });
+    };
+
     const handleDeleteMessage = (msgId, forEveryone) => {
-        if (!activeContactId) return;
+        const chatId = activeContactId;
+        if (!chatId) return;
 
-        // 1. Delete locally
         setChats(prev => ({
             ...prev,
-            [activeContactId]: (prev[activeContactId] || []).map(msg =>
-                msg.id === msgId ? { ...msg, deleted: true, text: '' } : msg
-            )
+            [chatId]: (prev[chatId] || []).map(msg => (msg.id === msgId ? { ...msg, deleted: true, text: '' } : msg)),
         }));
 
-        // 2. Send delete signal
-        if (forEveryone) {
-            const activeContact = contacts.find(c => c.id === activeContactId);
-            const payload = JSON.stringify({ type: 'delete', targetId: msgId, groupId: activeContact?.isGroup ? activeContactId : undefined });
-
-            if (activeContact && activeContact.isGroup) {
-                // Broadcast Delete
-                activeContact.members.forEach(memberId => {
-                    if (memberId === user.peerId) return;
-                    const conn = connectionsRef.current[memberId];
-                    if (conn && conn.open) {
-                        const ciphertext = CryptoJS.AES.encrypt(payload, SECRET_KEY).toString();
-                        conn.send(ciphertext);
-                    }
-                });
-            } else {
-                const conn = connectionsRef.current[activeContactId];
-                if (conn && conn.open) {
-                    const ciphertext = CryptoJS.AES.encrypt(payload, SECRET_KEY).toString();
-                    conn.send(ciphertext);
-                }
-            }
-        }
+        if (!forEveryone) return;
+        const contact = contactsRef.current.find(c => c.id === chatId);
+        const packet = encrypt({ type: 'delete', targetId: msgId, groupId: contact?.isGroup ? chatId : undefined });
+        const targets = contact?.isGroup ? contact.members.filter(m => m !== user.peerId) : [chatId];
+        targets.forEach(t => {
+            const conn = connectionsRef.current[t];
+            if (conn?.open) { try { conn.send(packet); } catch (e) { error('Delete send failed', e); } }
+        });
     };
 
-    // New Feature: Clear/Delete Contact
     const handleClearChat = (contactId) => {
-        if (confirm("Are you sure you want to delete this contact and all messages?")) {
-            // Remove messages
+        if (confirm("Delete this conversation and all its messages?")) {
             setChats(prev => {
-                const newChats = { ...prev };
-                delete newChats[contactId];
-                return newChats;
+                const next = { ...prev };
+                delete next[contactId];
+                return next;
             });
-            // Remove contact
             setContacts(prev => prev.filter(c => c.id !== contactId));
-
-            // Go back
             setActiveContactId(null);
         }
     };
 
-    // New Feature: Rename Contact Locally
     const handleRenameContact = (contactId, newName) => {
         if (!newName.trim()) return;
-        setContacts(prev => prev.map(c => {
-            if (c.id === contactId) {
-                return { ...c, name: newName.trim() };
-            }
-            return c;
-        }));
+        setContacts(prev => prev.map(c => (c.id === contactId ? { ...c, name: newName.trim() } : c)));
     };
 
     const handleAddContact = (contactId, contactName) => {
-        setContacts(prev => [
-            ...prev,
-            {
-                id: contactId,
-                name: contactName || `User ${contactId.substring(0, 4)}`,
-                lastMessage: '',
-                lastMessageTime: ''
-            }
-        ]);
+        setContacts(prev => [...prev, {
+            id: contactId,
+            name: contactName || `User ${contactId.substring(0, 4)}`,
+            lastMessage: '',
+            lastMessageTime: '',
+        }]);
     };
 
+    // ---------- derived view state ----------
     const activeMessages = activeContactId ? (chats[activeContactId] || []) : [];
     const activeContact = contacts.find(c => c.id === activeContactId) || (activeContactId ? { id: activeContactId } : null);
 
+    let activeStatus = 'disconnected';
+    if (activeContact?.isGroup) {
+        const others = activeContact.members.filter(m => m !== user.peerId);
+        if (others.some(m => connStatus[m] === 'connected')) activeStatus = 'connected';
+        else if (others.some(m => connStatus[m] === 'connecting')) activeStatus = 'connecting';
+    } else if (activeContactId) {
+        activeStatus = connStatus[activeContactId] || 'disconnected';
+    }
+
     return (
         <div className={`flex h-screen overflow-hidden ${theme === 'dark' ? 'dark bg-gray-900' : 'bg-gray-100'}`}>
-            {/* Sidebar: Hidden on Mobile if chat is open, Always visible on Desktop */}
             <div className={`${activeContactId ? 'hidden md:flex' : 'flex'} w-full md:w-80 flex-col h-full border-r ${theme === 'dark' ? 'border-gray-700' : 'border-gray-200'}`}>
                 <Sidebar
                     user={user}
@@ -753,7 +760,6 @@ const Dashboard = ({ user, onLogout, theme, toggleTheme }) => {
                 />
             </div>
 
-            {/* ChatArea: Hidden on Mobile if no chat open, Always visible on Desktop */}
             <div className={`${!activeContactId ? 'hidden md:flex' : 'flex'} flex-1 h-full flex-col`}>
                 <ChatArea
                     activeContact={activeContact}
@@ -762,8 +768,12 @@ const Dashboard = ({ user, onLogout, theme, toggleTheme }) => {
                     onSendFile={handleSendFile}
                     onDeleteMessage={handleDeleteMessage}
                     onClearChat={() => handleClearChat(activeContactId)}
+                    onRenameContact={(name) => handleRenameContact(activeContactId, name)}
+                    onRetry={handleRetry}
                     myId={user.peerId}
-                    connectionStatus={connectionStatus}
+                    connectionStatus={activeStatus}
+                    routeInfo={activeContactId ? routeInfo[activeContactId] : null}
+                    signalingStatus={signalingStatus}
                     onBack={() => setActiveContactId(null)}
                     theme={theme}
                 />

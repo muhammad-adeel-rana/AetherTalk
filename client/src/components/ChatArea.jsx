@@ -1,6 +1,6 @@
 import { useState, useRef, useEffect } from 'react';
 
-const ChatArea = ({ activeContact, messages, onSendMessage, onSendFile, onDeleteMessage, onClearChat, onRenameContact, myId, connectionStatus, onBack, theme }) => {
+const ChatArea = ({ activeContact, messages, onSendMessage, onSendFile, onDeleteMessage, onClearChat, onRenameContact, onRetry, myId, connectionStatus, routeInfo, signalingStatus, onBack, theme }) => {
     const [input, setInput] = useState('');
     const [isRenaming, setIsRenaming] = useState(false);
     const [renameInput, setRenameInput] = useState('');
@@ -16,11 +16,13 @@ const ChatArea = ({ activeContact, messages, onSendMessage, onSendFile, onDelete
         messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
     }, [messages]);
 
-    // Reset renaming state when contact changes
-    useEffect(() => {
+    // Reset renaming state when contact changes (adjust state during render, not in an effect)
+    const [renamingFor, setRenamingFor] = useState(activeContact?.id);
+    if (renamingFor !== activeContact?.id) {
+        setRenamingFor(activeContact?.id);
         setIsRenaming(false);
         setRenameInput('');
-    }, [activeContact?.id]);
+    }
 
     useEffect(() => {
         // Close menu on click elsewhere
@@ -132,7 +134,13 @@ const ChatArea = ({ activeContact, messages, onSendMessage, onSendFile, onDelete
                             </span>
                         )}
                         <span className="text-gray-500 mx-1">|</span>
-                        <span className="text-green-600">P2P Encrypted</span>
+                        {routeInfo?.route === 'relay' ? (
+                            <span className="text-orange-500" title={`${routeInfo.localType}/${routeInfo.remoteType} via ${routeInfo.protocol}`}>Relayed (TURN)</span>
+                        ) : routeInfo?.route === 'direct' ? (
+                            <span className="text-green-600" title={`${routeInfo.localType}/${routeInfo.remoteType} via ${routeInfo.protocol}${routeInfo.rttMs != null ? `, ${routeInfo.rttMs}ms` : ''}`}>Direct P2P</span>
+                        ) : (
+                            <span className="text-gray-400">No route</span>
+                        )}
                     </p>
                 </div>
 
@@ -140,7 +148,7 @@ const ChatArea = ({ activeContact, messages, onSendMessage, onSendFile, onDelete
                 <div className="flex items-center gap-2">
                     {(connectionStatus === 'disconnected' || connectionStatus === 'error') && (
                         <button
-                            onClick={() => { if (onSendMessage) onSendMessage(''); }}
+                            onClick={() => onRetry?.()}
                             className="text-xs bg-blue-100 text-blue-600 px-2 py-1 rounded hover:bg-blue-200"
                         >
                             Retry
@@ -149,20 +157,28 @@ const ChatArea = ({ activeContact, messages, onSendMessage, onSendFile, onDelete
                     <button
                         onClick={onClearChat}
                         className="text-gray-400 hover:text-red-500 p-2"
-                        title="Clear Chat"
+                        title="Delete conversation"
                     >
                         <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" /></svg>
                     </button>
                 </div>
             </div>
 
+            {signalingStatus && signalingStatus !== 'online' && (
+                <div className="bg-orange-100 text-orange-700 text-xs px-3 py-1 text-center">
+                    {signalingStatus === 'error'
+                        ? 'Cannot reach the signaling server. Messages cannot be delivered right now.'
+                        : 'Connecting to the signaling server…'}
+                </div>
+            )}
+
             {/* Messages */}
             <div className="flex-1 overflow-y-auto p-4 flex flex-col gap-2">
-                {messages.map((msg, index) => {
+                {messages.map((msg) => {
                     const isMe = msg.sender === 'me' || msg.sender === myId;
                     return (
                         <div
-                            key={index}
+                            key={msg.id}
                             className={`max-w-[70%] flex flex-col group ${isMe ? 'self-end items-end' : 'self-start items-start'}`}
                         >
                             <div
@@ -199,7 +215,7 @@ const ChatArea = ({ activeContact, messages, onSendMessage, onSendFile, onDelete
                                                         <div className="bg-blue-500 text-white p-2 rounded">📄</div>
                                                         <div className="flex flex-col overflow-hidden">
                                                             <span className="font-bold truncate max-w-[150px]">{msg.text}</span>
-                                                            <span className="text-xs opacity-70">Variable Size</span>
+                                                            {msg.fileSize != null && <span className="text-xs opacity-70">{(msg.fileSize / 1024).toFixed(1)} KB</span>}
                                                         </div>
                                                     </div>
                                                 )}
@@ -208,7 +224,9 @@ const ChatArea = ({ activeContact, messages, onSendMessage, onSendFile, onDelete
                                                         Download
                                                     </a>
                                                 ) : (
-                                                    <span className="text-xs opacity-50 italic">Uploading...</span>
+                                                    <span className="text-xs opacity-50 italic">
+                                                        {msg.status === 'sending' ? 'Sending…' : 'File unavailable (not kept after reload)'}
+                                                    </span>
                                                 )}
                                             </div>
                                         ) : (
@@ -226,6 +244,9 @@ const ChatArea = ({ activeContact, messages, onSendMessage, onSendFile, onDelete
                                             <span className="text-[10px] leading-none">
                                                 {msg.time}
                                             </span>
+                                            {isMe && msg.status === 'sending' && <span className="text-[10px]" title="Sending">⏳</span>}
+                                            {isMe && msg.status === 'sent' && <span className="text-[10px]" title="Handed to the peer connection">✓</span>}
+                                            {isMe && msg.status === 'failed' && <span className="text-[10px] text-red-500 font-bold" title="Could not reach the peer. Message was not delivered.">⚠ Not delivered</span>}
                                         </div>
                                     )}
                                 </div>

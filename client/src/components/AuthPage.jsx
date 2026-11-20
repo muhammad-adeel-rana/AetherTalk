@@ -1,5 +1,17 @@
 import { useState } from 'react';
-import { generateKeyPair, exportKey } from '../utils/crypto';
+import { generateKeyPair, exportKey, hashPassword, randomSalt } from '../utils/crypto';
+
+// 0300xxxxxxx and 92300xxxxxxx are the same person -> canonical 923xxxxxxxxx
+const normalizePhone = (p) => (p.startsWith('03') ? `92${p.slice(1)}` : p);
+
+// Never hand password material to the rest of the app / session storage
+const toSession = (account) => {
+    const safe = { ...account };
+    delete safe.password;
+    delete safe.passwordHash;
+    delete safe.salt;
+    return safe;
+};
 
 const AuthPage = ({ onLogin }) => {
     const [isLogin, setIsLogin] = useState(true);
@@ -43,14 +55,27 @@ const AuthPage = ({ onLogin }) => {
 
         if (isLogin) {
             // LOGIN
-            if (users[phone] && users[phone].password === password) {
-                onLogin(users[phone]);
+            const account = users[normalizePhone(phone)] || users[phone]; // legacy accounts used the raw number
+            let ok = false;
+            if (account?.passwordHash) {
+                ok = (await hashPassword(password, account.salt)) === account.passwordHash;
+            } else if (account?.password !== undefined && account.password === password) {
+                // Legacy plaintext account: verify once, then upgrade to a hash
+                ok = true;
+                account.salt = randomSalt();
+                account.passwordHash = await hashPassword(password, account.salt);
+                delete account.password;
+                localStorage.setItem('chat_users', JSON.stringify(users));
+            }
+            if (ok) {
+                onLogin(toSession(account));
             } else {
                 setError("Invalid phone number or password.");
             }
         } else {
+            const accountKey = normalizePhone(phone);
             // SIGNUP
-            if (users[phone]) {
+            if (users[accountKey]) {
                 setError("Account already exists for this number.");
                 return;
             }
@@ -66,23 +91,25 @@ const AuthPage = ({ onLogin }) => {
                 // We use a prefix to avoid collisions with random IDs, but keep it deterministic for the user.
                 // In a real PDC app, phone number maps to an ID via a Hash Table (DHT). 
                 // Here we just use the phone number directly as part of the ID for easy discovery.
-                const peerId = `phone-${phone}`;
+                const peerId = `phone-${accountKey}`;
 
+                const salt = randomSalt();
                 const newUser = {
-                    username: phone, // Phone is the unique ID/Username
+                    username: accountKey, // Normalized phone is the unique ID/Username
                     displayName: name.trim().toUpperCase(), // Official Display Name
-                    password,
+                    salt,
+                    passwordHash: await hashPassword(password, salt),
                     peerId,
                     publicKey: publicKeyJwk
                 };
 
                 // Store User
-                users[phone] = newUser;
+                users[accountKey] = newUser;
                 localStorage.setItem('chat_users', JSON.stringify(users));
 
-                localStorage.setItem(`private_key_${phone}`, JSON.stringify(privateKeyJwk));
+                localStorage.setItem(`private_key_${accountKey}`, JSON.stringify(privateKeyJwk));
 
-                onLogin(newUser);
+                onLogin(toSession(newUser));
             } catch (err) {
                 console.error(err);
                 setError("Failed to generate secure keys.");
@@ -138,7 +165,7 @@ const AuthPage = ({ onLogin }) => {
                             <input
                                 type="tel"
                                 className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-[#00a884] focus:border-[#00a884] outline-none transition bg-gray-50"
-                                placeholder="e.g. 1234567890"
+                                placeholder="e.g. 03001234567"
                                 value={phone}
                                 onChange={handlePhoneChange}
                             />

@@ -1,22 +1,20 @@
-import { useState, useEffect } from 'react';
+import { useState } from 'react';
 import AuthPage from './components/AuthPage';
 import Dashboard from './components/Dashboard';
 
 function App() {
-  const [user, setUser] = useState(null);
-  const [loading, setLoading] = useState(true);
+  const [user, setUser] = useState(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem('chat_current_user') || 'null');
+      if (saved) { delete saved.password; delete saved.passwordHash; delete saved.salt; }
+      return saved;
+    } catch {
+      return null;
+    }
+  });
   const [theme, setTheme] = useState(() => {
     return localStorage.getItem('chat_theme') || 'light';
   });
-
-  useEffect(() => {
-    // Check for existing session
-    const savedUser = localStorage.getItem('chat_current_user');
-    if (savedUser) {
-      setUser(JSON.parse(savedUser));
-    }
-    setLoading(false);
-  }, []);
 
   const handleLogin = (userData) => {
     setUser(userData);
@@ -35,10 +33,6 @@ function App() {
       return newTheme;
     });
   };
-
-  if (loading) {
-    return <div className="min-h-screen flex items-center justify-center text-gray-500">Loading...</div>;
-  }
 
   return (
     <>

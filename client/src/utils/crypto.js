@@ -81,7 +81,7 @@ export const verifyMessage = async (publicKey, text, signatureBase64) => {
 
 // --- Helpers for Base64 conversion ---
 
-function bufferToBase64(buffer) {
+export function bufferToBase64(buffer) {
     let binary = '';
     const bytes = new Uint8Array(buffer);
     const len = bytes.byteLength;
@@ -91,7 +91,7 @@ function bufferToBase64(buffer) {
     return window.btoa(binary);
 }
 
-function base64ToBuffer(base64) {
+export function base64ToBuffer(base64) {
     const binary_string = window.atob(base64);
     const len = binary_string.length;
     const bytes = new Uint8Array(len);
@@ -100,3 +100,26 @@ function base64ToBuffer(base64) {
     }
     return bytes.buffer;
 }
+
+// --- Password hashing (PBKDF2-SHA256) ---
+// Local-only improvement: passwords are no longer stored in plaintext.
+// (Real authentication moves to the backend in Phase 1.)
+
+export const randomSalt = () =>
+    bufferToBase64(window.crypto.getRandomValues(new Uint8Array(16)).buffer);
+
+export const hashPassword = async (password, saltBase64) => {
+    const baseKey = await window.crypto.subtle.importKey(
+        "raw",
+        new TextEncoder().encode(password),
+        "PBKDF2",
+        false,
+        ["deriveBits"]
+    );
+    const bits = await window.crypto.subtle.deriveBits(
+        { name: "PBKDF2", hash: "SHA-256", salt: base64ToBuffer(saltBase64), iterations: 210000 },
+        baseKey,
+        256
+    );
+    return bufferToBase64(bits);
+};

@@ -22,6 +22,8 @@ const Sidebar = ({ user, contacts, activeContactId, onSelectContact, onAddContac
 
         let targetId = newContactId.trim();
         if (/^\d+$/.test(targetId)) {
+            // Same canonical form as signup: 03xxxxxxxxx -> 923xxxxxxxxx
+            if (targetId.startsWith('03')) targetId = `92${targetId.slice(1)}`;
             targetId = `phone-${targetId}`;
         }
 
@@ -71,7 +73,7 @@ const Sidebar = ({ user, contacts, activeContactId, onSelectContact, onAddContac
     const isDark = theme === 'dark';
 
     return (
-        <div className={`flex flex-col h-full transition-all duration-300 ${isCollapsed ? 'w-20' : 'w-80'} ${isDark ? 'bg-gray-900 border-gray-700' : 'bg-white border-r border-gray-200'}`}>
+        <div className={`relative flex flex-col h-full transition-all duration-300 ${isCollapsed ? 'w-20' : 'w-full md:w-80'} ${isDark ? 'bg-gray-900 border-gray-700' : 'bg-white border-r border-gray-200'}`}>
 
             {/* User Profile Header */}
             <div className={`p-4 border-b ${isDark ? 'bg-gray-800 border-gray-700' : 'bg-gray-50'}`}>
@@ -252,7 +254,7 @@ const Sidebar = ({ user, contacts, activeContactId, onSelectContact, onAddContac
                                     type="submit"
                                     className="px-3 py-1.5 text-sm bg-blue-600 text-white rounded hover:bg-blue-700"
                                 >
-                                    Add Friendly
+                                    Add Contact
                                 </button>
                             </div>
                         </form>
