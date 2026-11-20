@@ -1,6 +1,6 @@
 import { useState } from 'react';
 
-const Sidebar = ({ user, contacts, activeContactId, onSelectContact, onAddContact, onCreateGroup, onLogout, theme, toggleTheme }) => {
+const Sidebar = ({ user, contacts, unreadCounts = {}, activeContactId, onSelectContact, onAddContact, onCreateGroup, onLogout, theme, toggleTheme }) => {
     const [newContactId, setNewContactId] = useState('');
     const [newContactName, setNewContactName] = useState('');
     const [showAddModal, setShowAddModal] = useState(false);
@@ -176,9 +176,16 @@ const Sidebar = ({ user, contacts, activeContactId, onSelectContact, onAddContac
                                             </span>
                                         )}
                                     </div>
-                                    <p className="text-sm text-gray-500 truncate">
-                                        {contact.lastMessage || <span className="italic text-gray-400">No messages yet</span>}
-                                    </p>
+                                    <div className="flex items-center justify-between gap-2">
+                                        <p className="text-sm text-gray-500 truncate">
+                                            {contact.lastMessage || <span className="italic text-gray-400">No messages yet</span>}
+                                        </p>
+                                        {unreadCounts[contact.id] > 0 && (
+                                            <span className="bg-[#00a884] text-white text-[10px] font-bold rounded-full min-w-[18px] h-[18px] px-1 flex items-center justify-center shrink-0">
+                                                {unreadCounts[contact.id]}
+                                            </span>
+                                        )}
+                                    </div>
                                 </div>
                             )}
                         </div>

@@ -4,12 +4,15 @@ import CryptoJS from 'crypto-js';
 import Sidebar from './Sidebar';
 import ChatArea from './ChatArea';
 import { importKey, signMessage, verifyMessage, bufferToBase64, base64ToBuffer } from '../utils/crypto';
-import { PEER_SERVER, ICE_SERVERS, IS_DEV, MAX_FILE_SIZE } from '../utils/config';
+import { PEER_SERVER, ICE_SERVERS, IS_DEV, MAX_FILE_SIZE, WS_URL } from '../utils/config';
 import { getRouteInfo } from '../utils/connectionStats';
 import { log, warn, error } from '../utils/logger';
-import { lookupUser } from '../api/auth';
-import { ApiError } from '../api/client';
+import { lookupUser, getUserById } from '../api/auth';
+import { ApiError, refreshAccessToken } from '../api/client';
+import { getSession } from '../api/session';
 import { normalizePhone } from '../utils/phone';
+import { useChatStorage } from '../store/useChatStorage';
+import { RelaySocket } from '../realtime/relay';
 
 // TODO(Phase 2): a hardcoded shared key is NOT real end-to-end encryption.
 // It is kept only until per-conversation keys (ECDH + AES-GCM) replace it.
@@ -20,31 +23,13 @@ const POLL_INTERVAL = 10000;
 const FILE_CHUNK_SIZE = 16 * 1024;
 const BUFFER_HIGH_WATER = 1024 * 1024; // pause sending when >1MB queued in the data channel
 
+// Delivery progress only ever moves forward
+const STATUS_RANK = { failed: 0, sending: 1, sent: 2, delivered: 3, read: 4 };
+
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 const nowTime = () => new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 
-// ---------- local persistence helpers ----------
-const loadChatData = (username) => {
-    try {
-        const saved = JSON.parse(localStorage.getItem(`chat_data_${username}`) || 'null');
-        if (!saved) return { contacts: [], chats: {} };
-        // Blob URLs do not survive a reload, and "sending" can never be resumed.
-        const chats = Object.fromEntries(Object.entries(saved.chats || {}).map(([k, msgs]) => [
-            k,
-            msgs.map(m => ({
-                ...m,
-                fileUrl: null,
-                status: m.status === 'sending' ? 'failed' : m.status,
-            })),
-        ]));
-        return { contacts: saved.contacts || [], chats };
-    } catch (e) {
-        error('Failed to load chat data', e);
-        return { contacts: [], chats: {} };
-    }
-};
-
-// Trust-on-first-use store of other peers' public keys (learned via handshake)
+// Trust store of other peers' public keys (directory-provided, or learned via handshake)
 const peerKeysKey = (username) => `peer_keys_${username}`;
 const getPeerKeys = (username) => {
     try { return JSON.parse(localStorage.getItem(peerKeysKey(username)) || '{}'); } catch { return {}; }
@@ -56,24 +41,25 @@ const savePeerKey = (username, peerId, entry) => {
 };
 
 const Dashboard = ({ user, onLogout, theme, toggleTheme }) => {
-    const [contacts, setContacts] = useState(() => loadChatData(user.username).contacts);
-    const [chats, setChats] = useState(() => loadChatData(user.username).chats);
+    const { db, ready, contacts, setContacts, chats, setChats, deleteChat } = useChatStorage(user);
     const [activeContactId, setActiveContactId] = useState(null);
 
-    // Connection state is tracked PER contact (not one global value)
+    // P2P connection state is tracked PER contact
     const [connStatus, setConnStatus] = useState({});   // peerId -> connected|connecting|disconnected|error
     const [routeInfo, setRouteInfo] = useState({});     // peerId -> { route: 'direct'|'relay', ... }
-    const [signalingStatus, setSignalingStatus] = useState('connecting'); // connecting|online|error
+    const [relayStatus, setRelayStatus] = useState('connecting'); // server relay: connecting|online|offline
 
     const peerRef = useRef(null);
+    const relayRef = useRef(null);
     const connectionsRef = useRef({});          // peerId -> DataConnection
     const privateKeyRef = useRef(null);
     const activeIdRef = useRef(null);
     const contactsRef = useRef(contacts);
-    const handlerRef = useRef(null);            // always points at the latest incoming-message handler
+    const handlerRef = useRef(null);            // latest P2P/relay packet handler
+    const relayFrameRef = useRef(null);         // latest relay frame handler
     const transfersRef = useRef({});            // incoming file transfers
+    const userIdCache = useRef(new Map());      // server userId -> peerId
 
-    // Keep refs in sync so long-lived PeerJS callbacks never see stale state
     useEffect(() => { activeIdRef.current = activeContactId; }, [activeContactId]);
     useEffect(() => { contactsRef.current = contacts; }, [contacts]);
 
@@ -94,19 +80,23 @@ const Dashboard = ({ user, onLogout, theme, toggleTheme }) => {
         })();
     }, [user.username]);
 
-    // Persist (file URLs are never persisted)
-    useEffect(() => {
-        try {
-            const safeChats = Object.fromEntries(Object.entries(chats).map(([k, msgs]) => [
-                k, msgs.map(m => (m.fileUrl ? { ...m, fileUrl: null } : m)),
-            ]));
-            localStorage.setItem(`chat_data_${user.username}`, JSON.stringify({ contacts, chats: safeChats }));
-        } catch (e) {
-            error('Could not save chat data (storage full?)', e);
-        }
-    }, [contacts, chats, user.username]);
-
     // ---------- message state helpers ----------
+    // Move a message's delivery status forward (never backwards)
+    const bumpStatus = (msgId, status) =>
+        setChats(prev => {
+            for (const [chatId, msgs] of Object.entries(prev)) {
+                const i = msgs.findIndex(m => m.id === msgId);
+                if (i === -1) continue;
+                const cur = msgs[i];
+                const allowed = status === 'failed' ? cur.status === 'sending' : (STATUS_RANK[status] > (STATUS_RANK[cur.status] ?? 0));
+                if (!allowed) return prev;
+                const next = msgs.slice();
+                next[i] = { ...cur, status };
+                return { ...prev, [chatId]: next };
+            }
+            return prev;
+        });
+
     const setMsgStatus = (chatId, msgId, status) =>
         setChats(prev => ({
             ...prev,
@@ -118,7 +108,40 @@ const Dashboard = ({ user, onLogout, theme, toggleTheme }) => {
             ? { ...c, lastMessage: text, lastMessageTime: time, lastMessageId: msgId }
             : c)));
 
-    // ---------- connection management ----------
+    // ---------- identity resolution (server userId <-> peerId) ----------
+    const saveDirectoryKey = (peerId, found) => {
+        if (found.publicKey) savePeerKey(user.username, peerId, { publicKey: found.publicKey, displayName: found.displayName, source: 'directory' });
+    };
+
+    // A contact's server user id (needed to address relay messages). Legacy contacts are resolved lazily.
+    const resolveUserId = async (contact) => {
+        if (contact.userId) return contact.userId;
+        const phone = contact.id.replace(/^phone-/, '');
+        const found = await lookupUser(phone);
+        saveDirectoryKey(contact.id, found);
+        setContacts(prev => prev.map(c => (c.id === contact.id ? { ...c, userId: found.id, phone } : c)));
+        return found.id;
+    };
+
+    const peerIdForUser = async (userId) => {
+        const cached = userIdCache.current.get(userId);
+        if (cached) return cached;
+        const known = contactsRef.current.find(c => c.userId === userId);
+        if (known) { userIdCache.current.set(userId, known.id); return known.id; }
+
+        const found = await getUserById(userId);
+        const peerId = `phone-${found.phone}`;
+        saveDirectoryKey(peerId, found);
+        setContacts(prev => {
+            const existing = prev.find(c => c.id === peerId);
+            if (existing) return prev.map(c => (c.id === peerId ? { ...c, userId: found.id, phone: found.phone } : c));
+            return [...prev, { id: peerId, userId: found.id, phone: found.phone, name: found.displayName, lastMessage: '', lastMessageTime: '' }];
+        });
+        userIdCache.current.set(userId, peerId);
+        return peerId;
+    };
+
+    // ---------- P2P connection management ----------
     const refreshRoute = (conn) => {
         setTimeout(async () => {
             const info = await getRouteInfo(conn.peerConnection);
@@ -140,7 +163,6 @@ const Dashboard = ({ user, onLogout, theme, toggleTheme }) => {
     };
 
     const dropConnection = (conn, status) => {
-        // Only touch shared state if this conn is still the current one (glare-safe)
         if (connectionsRef.current[conn.peer] === conn) {
             delete connectionsRef.current[conn.peer];
             setStatus(conn.peer, status);
@@ -151,7 +173,6 @@ const Dashboard = ({ user, onLogout, theme, toggleTheme }) => {
                 return next;
             });
         }
-        // Abort half-received files from this peer
         Object.entries(transfersRef.current).forEach(([id, t]) => {
             if (t.from === conn.peer) delete transfersRef.current[id];
         });
@@ -164,7 +185,7 @@ const Dashboard = ({ user, onLogout, theme, toggleTheme }) => {
         setStatus(peerId, conn.open ? 'connected' : 'connecting');
 
         const onOpen = () => {
-            if (connectionsRef.current[peerId] !== conn) return; // superseded by a newer connection
+            if (connectionsRef.current[peerId] !== conn) return;
             log(`Connection to ${peerId} open`);
             setStatus(peerId, 'connected');
             try { sendHandshake(conn); } catch (e) { error('Handshake failed', e); }
@@ -174,7 +195,7 @@ const Dashboard = ({ user, onLogout, theme, toggleTheme }) => {
         conn.on('open', onOpen);
         if (conn.open) onOpen();
 
-        conn.on('data', (payload) => handlerRef.current?.(peerId, payload));
+        conn.on('data', (payload) => handlerRef.current?.(peerId, payload, 'p2p'));
 
         conn.on('close', () => {
             log(`Connection to ${peerId} closed`);
@@ -188,7 +209,6 @@ const Dashboard = ({ user, onLogout, theme, toggleTheme }) => {
         });
     };
 
-    // Returns an open or in-progress connection, creating one if needed. null if signaling isn't ready.
     const ensureConnection = (peerId) => {
         const peer = peerRef.current;
         if (!peer || !peer.open || peer.destroyed) return null;
@@ -196,7 +216,7 @@ const Dashboard = ({ user, onLogout, theme, toggleTheme }) => {
         const existing = connectionsRef.current[peerId];
         if (existing) {
             if (existing.open) return existing;
-            if (Date.now() - existing._startedAt < CONNECT_TIMEOUT) return existing; // still negotiating
+            if (Date.now() - existing._startedAt < CONNECT_TIMEOUT) return existing;
             warn(`Connection to ${peerId} timed out, retrying`);
             const stale = existing;
             dropConnection(stale, 'disconnected');
@@ -208,20 +228,19 @@ const Dashboard = ({ user, onLogout, theme, toggleTheme }) => {
         return conn;
     };
 
-    // Resolve with an OPEN connection, or null if it cannot be established in time
     const whenOpen = async (peerId, timeout = CONNECT_TIMEOUT) => {
         const deadline = Date.now() + timeout;
         if (!ensureConnection(peerId)) return null;
         while (Date.now() < deadline) {
             const c = connectionsRef.current[peerId];
             if (c?.open) return c;
-            if (!c) return null; // connection failed / was dropped
+            if (!c) return null;
             await sleep(150);
         }
         return null;
     };
 
-    // Auto-connect to the active chat (and its members for groups) + keep retrying
+    // Opportunistic P2P to the active chat (and its members for groups)
     useEffect(() => {
         if (!activeContactId) return;
 
@@ -252,7 +271,6 @@ const Dashboard = ({ user, onLogout, theme, toggleTheme }) => {
             attempts++;
             if (maxAttempts && attempts > maxAttempts) {
                 error(`Giving up: ${reason}`);
-                setSignalingStatus('error');
                 return;
             }
             const delay = Math.min(2000 * 2 ** (attempts - 1), 30000);
@@ -264,7 +282,6 @@ const Dashboard = ({ user, onLogout, theme, toggleTheme }) => {
         const init = () => {
             if (cancelled) return;
             if (peer && !peer.destroyed) peer.destroy();
-            setSignalingStatus('connecting');
 
             peer = new Peer(user.peerId, {
                 ...PEER_SERVER,
@@ -277,7 +294,6 @@ const Dashboard = ({ user, onLogout, theme, toggleTheme }) => {
             thisPeer.on('open', (id) => {
                 log('My Peer ID:', id);
                 attempts = 0;
-                setSignalingStatus('online');
                 const active = activeIdRef.current;
                 if (active) {
                     const c = contactsRef.current.find(x => x.id === active);
@@ -290,10 +306,10 @@ const Dashboard = ({ user, onLogout, theme, toggleTheme }) => {
                 const existing = connectionsRef.current[conn.peer];
                 if (existing) {
                     if (existing.open) {
-                        conn.close(); // already connected
+                        conn.close();
                         return;
                     }
-                    // Glare: both sides dialled at once. The side with the smaller ID keeps its outgoing connection.
+                    // Glare: the side with the smaller ID keeps its outgoing connection.
                     if (user.peerId < conn.peer) {
                         warn(`Glare with ${conn.peer}: keeping our outgoing connection`);
                         conn.close();
@@ -308,7 +324,6 @@ const Dashboard = ({ user, onLogout, theme, toggleTheme }) => {
             thisPeer.on('disconnected', () => {
                 if (cancelled || thisPeer.destroyed) return;
                 warn('Lost signaling connection, reconnecting…');
-                setSignalingStatus('connecting');
                 setTimeout(() => {
                     if (!cancelled && !thisPeer.destroyed) {
                         try { thisPeer.reconnect(); } catch { scheduleRetry('reconnect failed'); }
@@ -319,7 +334,6 @@ const Dashboard = ({ user, onLogout, theme, toggleTheme }) => {
             thisPeer.on('error', (err) => {
                 error("PeerJS error:", err.type, err.message);
                 if (err.type === 'peer-unavailable') {
-                    // The *target* is offline. Fail that attempt quickly instead of waiting for the timeout.
                     const m = /peer (\S+)/.exec(err.message || '');
                     const target = m && m[1];
                     const c = target && connectionsRef.current[target];
@@ -328,10 +342,8 @@ const Dashboard = ({ user, onLogout, theme, toggleTheme }) => {
                         try { c.close(); } catch { /* ignore */ }
                     }
                 } else if (err.type === 'unavailable-id') {
-                    // Our ID is still held (old tab / React dev remount). Retry a few times.
                     scheduleRetry(`ID ${user.peerId} is taken`, 6);
                 } else if (['network', 'server-error', 'socket-error', 'socket-closed'].includes(err.type)) {
-                    setSignalingStatus('error');
                     if (thisPeer.destroyed) scheduleRetry('signaling unreachable');
                 }
             });
@@ -351,15 +363,81 @@ const Dashboard = ({ user, onLogout, theme, toggleTheme }) => {
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [user.peerId]);
 
+    // ---------- server relay (store-and-forward, acks, receipts) ----------
+    const flushOutbox = async () => {
+        const items = (await db.outbox.toArray()).sort((a, b) => a.clientTs - b.clientTs);
+        items.forEach(o => relayRef.current?.send({
+            type: 'send', id: o.id, to: o.to, ciphertext: o.ciphertext, clientTs: o.clientTs,
+        }));
+    };
+
+    const handleRelayFrame = async (frame) => {
+        switch (frame.type) {
+            case 'ack':
+                await db.outbox.delete(frame.id);
+                bumpStatus(frame.id, 'sent');
+                break;
+            case 'receipt':
+                bumpStatus(frame.id, frame.status);
+                break;
+            case 'error':
+                warn('Relay error', frame);
+                if (frame.id) {
+                    await db.outbox.delete(frame.id);
+                    bumpStatus(frame.id, 'failed');
+                }
+                break;
+            case 'message': {
+                let peerId;
+                try { peerId = await peerIdForUser(frame.from); }
+                catch (e) { error('Could not resolve sender, will retry on reconnect', e); return; }
+                await handleIncomingMessage(peerId, frame.ciphertext, 'relay');
+                // Always confirm (even duplicates / undecryptable) so the server can purge it
+                relayRef.current?.send({ type: 'delivered', id: frame.id });
+                break;
+            }
+            default:
+        }
+    };
+
+    useEffect(() => { relayFrameRef.current = handleRelayFrame; });
+
+    useEffect(() => {
+        if (!ready) return;
+        const relay = new RelaySocket({
+            url: WS_URL,
+            getToken: () => getSession()?.accessToken,
+            refreshToken: refreshAccessToken,
+            onStatus: setRelayStatus,
+            onReady: () => { flushOutbox().catch(e => error('Outbox flush failed', e)); },
+            onFrame: (f) => relayFrameRef.current?.(f),
+        });
+        relayRef.current = relay;
+        relay.start();
+        return () => { relay.stop(); relayRef.current = null; };
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [ready, user.id]);
+
+    // Read receipts: tell the server which messages of the open chat have been seen
+    useEffect(() => {
+        if (!activeContactId || relayStatus !== 'online') return;
+        const contact = contacts.find(c => c.id === activeContactId);
+        if (!contact || contact.isGroup) return;
+        const unread = (chats[activeContactId] || []).filter(m => m.sender !== 'me' && m.viaRelay && !m.readSent && !m.deleted && !m.isFile);
+        if (!unread.length) return;
+        if (relayRef.current?.send({ type: 'read', ids: unread.slice(0, 100).map(m => m.id) })) {
+            const ids = new Set(unread.slice(0, 100).map(m => m.id));
+            setChats(prev => ({
+                ...prev,
+                [activeContactId]: (prev[activeContactId] || []).map(m => (ids.has(m.id) ? { ...m, readSent: true } : m)),
+            }));
+        }
+    }, [activeContactId, chats, contacts, relayStatus, setChats]);
+
     // ---------- verification ----------
     const verifyFrom = async (peerId, id, text, time, signature) => {
         if (!signature) return false;
-        let keyJwk = getPeerKeys(user.username)[peerId]?.publicKey;
-        if (!keyJwk) {
-            // Fallback: account created in this same browser
-            const allUsers = JSON.parse(localStorage.getItem('chat_users') || '{}');
-            keyJwk = Object.values(allUsers).find(u => u.peerId === peerId)?.publicKey;
-        }
+        const keyJwk = getPeerKeys(user.username)[peerId]?.publicKey;
         if (!keyJwk) {
             warn(`Cannot verify ${peerId}: no public key yet`);
             return false;
@@ -373,17 +451,17 @@ const Dashboard = ({ user, onLogout, theme, toggleTheme }) => {
         }
     };
 
-    // ---------- incoming ----------
+    // ---------- incoming (P2P data channel or server relay) ----------
     const parsePlain = (payload) => {
         if (typeof payload !== 'string' || !payload.startsWith('{')) return null;
         try { return JSON.parse(payload); } catch { return null; }
     };
 
-    const handleIncomingMessage = async (senderId, payload) => {
-        const data = parsePlain(payload);
+    const handleIncomingMessage = async (senderId, payload, via = 'p2p') => {
+        const data = via === 'p2p' ? parsePlain(payload) : null; // plaintext control packets only travel P2P
 
         if (data) {
-            // --- Handshake: trust-on-first-use public key exchange ---
+            // --- Handshake: learn a key only if the directory has not already given us one ---
             if (data.type === 'handshake') {
                 if (data.publicKey && data.publicKey.kty === 'RSA') {
                     const known = getPeerKeys(user.username)[senderId];
@@ -391,10 +469,11 @@ const Dashboard = ({ user, onLogout, theme, toggleTheme }) => {
                         savePeerKey(user.username, senderId, {
                             publicKey: data.publicKey,
                             displayName: String(data.displayName || '').slice(0, 60),
+                            source: 'handshake',
                         });
                         log(`Stored public key for ${senderId} (first use)`);
                     } else if (known.publicKey.n !== data.publicKey.n) {
-                        warn(`⚠ Public key for ${senderId} CHANGED. Ignoring new key.`);
+                        warn(`⚠ Public key for ${senderId} differs from the one we trust. Ignoring.`);
                     }
                 }
                 return;
@@ -481,10 +560,10 @@ const Dashboard = ({ user, onLogout, theme, toggleTheme }) => {
                 });
                 return;
             }
-            return; // unknown plaintext type
+            return;
         }
 
-        // --- Encrypted packets ---
+        // --- Encrypted packets (both transports) ---
         let parsed;
         try {
             const bytes = CryptoJS.AES.decrypt(payload, SECRET_KEY);
@@ -516,7 +595,7 @@ const Dashboard = ({ user, onLogout, theme, toggleTheme }) => {
             return;
         }
 
-        // Group message
+        // Group message (P2P mesh only for now)
         if (parsed.type === 'group-msg') {
             const { groupId, id, text, time, signature, senderId: claimedSender } = parsed;
             const group = contactsRef.current.find(c => c.id === groupId && c.isGroup);
@@ -538,15 +617,23 @@ const Dashboard = ({ user, onLogout, theme, toggleTheme }) => {
             return;
         }
 
-        // Direct message
+        // Direct message. May arrive twice (P2P fast path + relay): dedupe by id.
         if (parsed.type === 'msg') {
             const { id, text, time, signature } = parsed;
             const isVerified = await verifyFrom(senderId, id, text, time, signature);
+            const viaRelay = via === 'relay';
 
             setChats(prev => {
                 const history = prev[senderId] || [];
-                if (history.find(m => m.id === id)) return prev;
-                return { ...prev, [senderId]: [...history, { id, sender: senderId, text, time, ts: Date.now(), isVerified }] };
+                const existing = history.find(m => m.id === id);
+                if (existing) {
+                    // Second copy: remember that the server has it too (needed for read receipts)
+                    if (viaRelay && !existing.viaRelay) {
+                        return { ...prev, [senderId]: history.map(m => (m.id === id ? { ...m, viaRelay: true } : m)) };
+                    }
+                    return prev;
+                }
+                return { ...prev, [senderId]: [...history, { id, sender: senderId, text, time, ts: Date.now(), isVerified, viaRelay }] };
             });
 
             setContacts(prev => {
@@ -566,6 +653,17 @@ const Dashboard = ({ user, onLogout, theme, toggleTheme }) => {
 
     // ---------- outgoing ----------
     const encrypt = (obj) => CryptoJS.AES.encrypt(JSON.stringify(obj), SECRET_KEY).toString();
+
+    // Queue a packet for a direct chat: durable outbox + relay (guaranteed) + P2P fast path (if open)
+    const dispatchDirect = async (contact, packet, id) => {
+        const to = await resolveUserId(contact);
+        const clientTs = Date.now();
+        await db.outbox.put({ id, to, ciphertext: packet, clientTs });
+        relayRef.current?.send({ type: 'send', id, to, ciphertext: packet, clientTs }); // else flushed on (re)connect
+
+        const conn = connectionsRef.current[contact.id];
+        if (conn?.open) { try { conn.send(packet); } catch (e) { warn('P2P fast path failed', e); } }
+    };
 
     const handleSendMessage = async (text) => {
         const chatId = activeContactId;
@@ -588,6 +686,7 @@ const Dashboard = ({ user, onLogout, theme, toggleTheme }) => {
         const contact = contactsRef.current.find(c => c.id === chatId);
 
         if (contact?.isGroup) {
+            // Groups still use the P2P mesh (server-side groups come later)
             const packet = encrypt({ type: 'group-msg', groupId: chatId, id, text, time, signature, senderId: user.peerId });
             const results = await Promise.all(contact.members.filter(m => m !== user.peerId).map(async (memberId) => {
                 const conn = await whenOpen(memberId);
@@ -595,14 +694,14 @@ const Dashboard = ({ user, onLogout, theme, toggleTheme }) => {
                 try { conn.send(packet); return true; } catch { return false; }
             }));
             setMsgStatus(chatId, id, results.some(Boolean) ? 'sent' : 'failed');
-        } else {
-            const conn = await whenOpen(chatId);
-            let ok = false;
-            if (conn) {
-                try { conn.send(encrypt({ type: 'msg', id, text, time, signature })); ok = true; }
-                catch (e) { error('Send failed', e); }
-            }
-            setMsgStatus(chatId, id, ok ? 'sent' : 'failed');
+            return;
+        }
+
+        try {
+            await dispatchDirect(contact || { id: chatId }, encrypt({ type: 'msg', id, text, time, signature }), id);
+        } catch (e) {
+            error('Could not queue message', e);
+            setMsgStatus(chatId, id, 'failed');
         }
     };
 
@@ -613,7 +712,6 @@ const Dashboard = ({ user, onLogout, theme, toggleTheme }) => {
         const targets = c?.isGroup ? c.members.filter(m => m !== user.peerId) : [id];
         targets.forEach(t => {
             if (connectionsRef.current[t]?.open) return;
-            // Drop any stuck attempt so a fresh one starts immediately
             const stuck = connectionsRef.current[t];
             if (stuck) { dropConnection(stuck, 'disconnected'); try { stuck.close(); } catch { /* ignore */ } }
             whenOpen(t).then(conn => { if (!conn) setStatus(t, 'disconnected'); });
@@ -647,8 +745,9 @@ const Dashboard = ({ user, onLogout, theme, toggleTheme }) => {
         updateContactLastMessage(chatId, `📎 ${file.name}`, time, fileId);
 
         try {
+            // Files are direct peer-to-peer only (the server relay carries small messages)
             const conn = await whenOpen(chatId);
-            if (!conn) throw new Error('peer not reachable');
+            if (!conn) throw new Error('peer not reachable directly');
 
             conn.send(JSON.stringify({
                 type: 'file-start', fileId, fileName: file.name, fileSize: file.size,
@@ -656,7 +755,6 @@ const Dashboard = ({ user, onLogout, theme, toggleTheme }) => {
             }));
 
             for (let i = 0; i < totalChunks; i++) {
-                // Backpressure: don't flood the data channel
                 while (conn.open && conn.dataChannel && conn.dataChannel.bufferedAmount > BUFFER_HIGH_WATER) {
                     await sleep(25);
                 }
@@ -685,7 +783,7 @@ const Dashboard = ({ user, onLogout, theme, toggleTheme }) => {
         memberIds.forEach(async (memberId) => {
             const conn = await whenOpen(memberId);
             if (conn) conn.send(invite);
-            else warn(`Could not deliver group invite to ${memberId} (offline). Offline delivery arrives with the backend.`);
+            else warn(`Could not deliver group invite to ${memberId} (offline). Server-side groups will fix this.`);
         });
     };
 
@@ -700,16 +798,24 @@ const Dashboard = ({ user, onLogout, theme, toggleTheme }) => {
 
         if (!forEveryone) return;
         const contact = contactsRef.current.find(c => c.id === chatId);
-        const packet = encrypt({ type: 'delete', targetId: msgId, groupId: contact?.isGroup ? chatId : undefined });
-        const targets = contact?.isGroup ? contact.members.filter(m => m !== user.peerId) : [chatId];
-        targets.forEach(t => {
-            const conn = connectionsRef.current[t];
-            if (conn?.open) { try { conn.send(packet); } catch (e) { error('Delete send failed', e); } }
-        });
+        const deletePacket = { type: 'delete', targetId: msgId, groupId: contact?.isGroup ? chatId : undefined };
+
+        if (contact?.isGroup) {
+            const packet = encrypt(deletePacket);
+            contact.members.filter(m => m !== user.peerId).forEach(t => {
+                const conn = connectionsRef.current[t];
+                if (conn?.open) { try { conn.send(packet); } catch (e) { error('Delete send failed', e); } }
+            });
+        } else {
+            // Relay it so an offline recipient also gets the deletion
+            dispatchDirect(contact || { id: chatId }, encrypt(deletePacket), crypto.randomUUID())
+                .catch(e => error('Delete send failed', e));
+        }
     };
 
     const handleClearChat = (contactId) => {
         if (confirm("Delete this conversation and all its messages?")) {
+            deleteChat(contactId);
             setChats(prev => {
                 const next = { ...prev };
                 delete next[contactId];
@@ -725,8 +831,7 @@ const Dashboard = ({ user, onLogout, theme, toggleTheme }) => {
         setContacts(prev => prev.map(c => (c.id === contactId ? { ...c, name: newName.trim() } : c)));
     };
 
-    // Contacts are resolved through the server's key directory (real user + trusted public key).
-    // Returns an error message, or null on success.
+    // Contacts are resolved through the server's key directory. Returns an error message, or null on success.
     const handleAddContact = async (phoneInput, nickname) => {
         const phone = normalizePhone(phoneInput);
         if (!phone) return 'Enter a valid Pakistani mobile number (e.g. 03001234567).';
@@ -742,24 +847,26 @@ const Dashboard = ({ user, onLogout, theme, toggleTheme }) => {
             return e instanceof ApiError ? e.message : 'Lookup failed. Try again.';
         }
 
-        // The directory is the source of truth for the public key (replaces trust-on-first-use)
-        if (found.publicKey) {
-            savePeerKey(user.username, peerId, { publicKey: found.publicKey, displayName: found.displayName, source: 'directory' });
-        }
+        saveDirectoryKey(peerId, found);
         setContacts(prev => [...prev, {
-            id: peerId,
-            userId: found.id,
-            phone,
+            id: peerId, userId: found.id, phone,
             name: nickname || found.displayName,
-            lastMessage: '',
-            lastMessageTime: '',
+            lastMessage: '', lastMessageTime: '',
         }]);
         return null;
     };
 
     // ---------- derived view state ----------
+    if (!ready) {
+        return <div className="min-h-screen flex items-center justify-center text-gray-500">Loading your chats…</div>;
+    }
+
     const activeMessages = activeContactId ? (chats[activeContactId] || []) : [];
     const activeContact = contacts.find(c => c.id === activeContactId) || (activeContactId ? { id: activeContactId } : null);
+
+    const unreadCounts = Object.fromEntries(Object.entries(chats).map(([id, msgs]) => [
+        id, id === activeContactId ? 0 : msgs.filter(m => m.sender !== 'me' && !m.readSent && !m.deleted).length,
+    ]));
 
     let activeStatus = 'disconnected';
     if (activeContact?.isGroup) {
@@ -776,6 +883,7 @@ const Dashboard = ({ user, onLogout, theme, toggleTheme }) => {
                 <Sidebar
                     user={user}
                     contacts={contacts}
+                    unreadCounts={unreadCounts}
                     activeContactId={activeContactId}
                     onSelectContact={setActiveContactId}
                     onAddContact={handleAddContact}
@@ -799,7 +907,7 @@ const Dashboard = ({ user, onLogout, theme, toggleTheme }) => {
                     myId={user.peerId}
                     connectionStatus={activeStatus}
                     routeInfo={activeContactId ? routeInfo[activeContactId] : null}
-                    signalingStatus={signalingStatus}
+                    serverStatus={relayStatus}
                     onBack={() => setActiveContactId(null)}
                     theme={theme}
                 />

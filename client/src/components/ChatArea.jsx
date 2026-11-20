@@ -1,6 +1,6 @@
 import { useState, useRef, useEffect } from 'react';
 
-const ChatArea = ({ activeContact, messages, onSendMessage, onSendFile, onDeleteMessage, onClearChat, onRenameContact, onRetry, myId, connectionStatus, routeInfo, signalingStatus, onBack, theme }) => {
+const ChatArea = ({ activeContact, messages, onSendMessage, onSendFile, onDeleteMessage, onClearChat, onRenameContact, onRetry, myId, connectionStatus, routeInfo, serverStatus, onBack, theme }) => {
     const [input, setInput] = useState('');
     const [isRenaming, setIsRenaming] = useState(false);
     const [renameInput, setRenameInput] = useState('');
@@ -114,32 +114,24 @@ const ChatArea = ({ activeContact, messages, onSendMessage, onSendFile, onDelete
                         </div>
                     )}
                     <p className="text-xs flex items-center gap-1">
-                        {/* Status Indicator */}
+                        {/* Direct P2P is the fast path; otherwise messages go through the server */}
                         {connectionStatus === 'connected' && (
-                            <span className="text-green-500 font-bold flex items-center gap-1">
+                            <span className="text-green-500 font-bold flex items-center gap-1" title={routeInfo ? `${routeInfo.localType}/${routeInfo.remoteType} via ${routeInfo.protocol}${routeInfo.rttMs != null ? `, ${routeInfo.rttMs}ms` : ''}` : ''}>
                                 <span className="w-2 h-2 rounded-full bg-green-500 inline-block animate-pulse"></span>
-                                Online
+                                {routeInfo?.route === 'relay' ? 'Online · Relayed (TURN)' : 'Online · Direct P2P'}
                             </span>
                         )}
                         {connectionStatus === 'connecting' && (
                             <span className="text-orange-500 font-bold flex items-center gap-1">
                                 <span className="w-2 h-2 rounded-full bg-orange-500 inline-block animate-ping"></span>
-                                Connecting...
+                                Connecting P2P…
                             </span>
                         )}
-                        {connectionStatus === 'disconnected' && (
+                        {(connectionStatus === 'disconnected' || connectionStatus === 'error') && (
                             <span className="text-gray-400 font-bold flex items-center gap-1">
                                 <span className="w-2 h-2 rounded-full bg-gray-400 inline-block"></span>
-                                Offline
+                                Via server
                             </span>
-                        )}
-                        <span className="text-gray-500 mx-1">|</span>
-                        {routeInfo?.route === 'relay' ? (
-                            <span className="text-orange-500" title={`${routeInfo.localType}/${routeInfo.remoteType} via ${routeInfo.protocol}`}>Relayed (TURN)</span>
-                        ) : routeInfo?.route === 'direct' ? (
-                            <span className="text-green-600" title={`${routeInfo.localType}/${routeInfo.remoteType} via ${routeInfo.protocol}${routeInfo.rttMs != null ? `, ${routeInfo.rttMs}ms` : ''}`}>Direct P2P</span>
-                        ) : (
-                            <span className="text-gray-400">No route</span>
                         )}
                     </p>
                 </div>
@@ -151,7 +143,7 @@ const ChatArea = ({ activeContact, messages, onSendMessage, onSendFile, onDelete
                             onClick={() => onRetry?.()}
                             className="text-xs bg-blue-100 text-blue-600 px-2 py-1 rounded hover:bg-blue-200"
                         >
-                            Retry
+                            Retry P2P
                         </button>
                     )}
                     <button
@@ -164,11 +156,11 @@ const ChatArea = ({ activeContact, messages, onSendMessage, onSendFile, onDelete
                 </div>
             </div>
 
-            {signalingStatus && signalingStatus !== 'online' && (
+            {serverStatus && serverStatus !== 'online' && (
                 <div className="bg-orange-100 text-orange-700 text-xs px-3 py-1 text-center">
-                    {signalingStatus === 'error'
-                        ? 'Cannot reach the signaling server. Messages cannot be delivered right now.'
-                        : 'Connecting to the signaling server…'}
+                    {serverStatus === 'connecting'
+                        ? 'Connecting to the server…'
+                        : 'You are offline. Messages will be sent automatically when you reconnect.'}
                 </div>
             )}
 
@@ -244,9 +236,11 @@ const ChatArea = ({ activeContact, messages, onSendMessage, onSendFile, onDelete
                                             <span className="text-[10px] leading-none">
                                                 {msg.time}
                                             </span>
-                                            {isMe && msg.status === 'sending' && <span className="text-[10px]" title="Sending">⏳</span>}
-                                            {isMe && msg.status === 'sent' && <span className="text-[10px]" title="Handed to the peer connection">✓</span>}
-                                            {isMe && msg.status === 'failed' && <span className="text-[10px] text-red-500 font-bold" title="Could not reach the peer. Message was not delivered.">⚠ Not delivered</span>}
+                                            {isMe && msg.status === 'sending' && <span className="text-[10px]" title="Waiting to reach the server">⏳</span>}
+                                            {isMe && msg.status === 'sent' && <span className="text-[10px]" title="Sent">✓</span>}
+                                            {isMe && msg.status === 'delivered' && <span className="text-[10px]" title="Delivered">✓✓</span>}
+                                            {isMe && msg.status === 'read' && <span className="text-[10px] text-blue-500 font-bold" title="Read">✓✓</span>}
+                                            {isMe && msg.status === 'failed' && <span className="text-[10px] text-red-500 font-bold" title="Could not be delivered">⚠ Not delivered</span>}
                                         </div>
                                     )}
                                 </div>

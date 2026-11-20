@@ -62,3 +62,5 @@ export async function request(path, opts = {}) {
         return send(path, { ...rest, token });
     }
 }
+
+export const refreshAccessToken = refreshTokens;
