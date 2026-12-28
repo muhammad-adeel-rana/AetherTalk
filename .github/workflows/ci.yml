@@ -1,0 +1,113 @@
+name: CI
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  server:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16-bookworm
+        env:
+          POSTGRES_DB: aethertalk_test
+          POSTGRES_USER: aethertalk
+          POSTGRES_PASSWORD: aethertalk-ci
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U aethertalk -d aethertalk_test"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    defaults:
+      run:
+        working-directory: AetherTalk-BE
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: AetherTalk-BE/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run build
+      - run: npm test
+        env:
+          TEST_DATABASE_URL: postgresql://aethertalk:aethertalk-ci@127.0.0.1:${{ job.services.postgres.ports[5432] }}/aethertalk_test
+
+  client:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: AetherTalk-Web-FE
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: AetherTalk-Web-FE/package-lock.json
+      - run: npm ci
+      - run: npm run lint
+      - run: npm test
+      - run: npm run build
+
+  staging:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version-file: .nvmrc
+      - name: Start isolated staging stack
+        env:
+          POSTGRES_PASSWORD: staging-smoke-only
+          JWT_SECRET: staging-smoke-only-jwt-secret-with-32-characters
+        run: docker compose up --build --wait --wait-timeout 120
+      - name: Smoke test through the gateway
+        run: |
+          curl --fail --silent --show-error --max-time 5 http://127.0.0.1:8080/ | grep -F '<title>AetherTalk</title>'
+          curl --fail --silent --show-error --max-time 5 http://127.0.0.1:8080/api/health | grep -F '{"ok":true}'
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict';
+          import { once } from 'node:events';
+
+          const signal = AbortSignal.timeout(5_000);
+          const relay = new WebSocket('ws://127.0.0.1:8080/api/ws');
+          try {
+            await once(relay, 'open', { signal });
+            const closed = once(relay, 'close', { signal });
+            relay.send(JSON.stringify({ type: 'ping' }));
+            const [event] = await closed;
+            assert.equal(event.code, 4401);
+          } finally {
+            relay.close();
+          }
+
+          const peer = new WebSocket('ws://127.0.0.1:8080/myapp/peerjs?key=peerjs&id=staging-ci&token=staging-ci');
+          try {
+            const [event] = await once(peer, 'message', { signal });
+            assert.equal(JSON.parse(event.data).type, 'OPEN');
+          } finally {
+            peer.close();
+          }
+          JS
+      - name: Show staging logs on failure
+        if: failure()
+        env:
+          POSTGRES_PASSWORD: staging-smoke-only
+          JWT_SECRET: staging-smoke-only-jwt-secret-with-32-characters
+        run: docker compose logs
